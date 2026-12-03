@@ -6,7 +6,8 @@
 
 -import(distributed_helper, [mim/0, require_rpc_nodes/1, rpc/4]).
 -import(graphql_helper, [execute_command/4, get_ok_value/2, get_unauthorized/1,
-                         get_err_msg/1, get_err_code/1]).
+                         get_err_msg/1, get_err_code/1, get_not_loaded/1,
+                         get_coercion_err_msg/1]).
 -import(domain_helper, [host_type/0]).
 
 suite() ->
@@ -21,8 +22,10 @@ all() ->
       {group, domain_admin_metrics}].
 
 groups() ->
-     [{metrics_http, [], metrics_tests()},
-      {metrics_cli, [], metrics_tests()},
+     [{metrics_http, [], metrics_tests() ++ [get_cluster_metrics_when_rpc_crashes,
+                                             {group, exometer_not_configured}]},
+      {metrics_cli, [], metrics_tests() ++ [{group, exometer_not_configured}]},
+      {exometer_not_configured, [], exometer_not_configured_tests()},
       {domain_admin_metrics, [], domain_admin_metrics_tests()}].
 
 metrics_tests() ->
@@ -32,6 +35,7 @@ metrics_tests() ->
      get_metrics_by_name_empty_args,
      get_metrics_by_name_empty_string,
      get_metrics_by_nonexistent_name,
+     get_metrics_by_never_registered_name_segment,
      get_metrics_for_specific_host_type,
      get_process_queue_length,
      get_inet_stats,
@@ -41,7 +45,9 @@ metrics_tests() ->
      get_by_name_metrics_as_dicts,
      get_metrics_as_dicts_by_nonexistent_name,
      get_metrics_as_dicts_with_key_one,
+     get_metrics_as_dicts_with_percentile_key,
      get_metrics_as_dicts_with_nonexistent_key,
+     get_metrics_as_dicts_with_never_registered_key,
      get_metrics_as_dicts_empty_args,
      get_metrics_as_dicts_empty_strings,
      get_cluster_metrics,
@@ -52,6 +58,11 @@ metrics_tests() ->
      get_cluster_metrics_with_nonexistent_key,
      get_cluster_metrics_empty_args,
      get_cluster_metrics_empty_strings].
+
+exometer_not_configured_tests() ->
+    [get_metrics_not_configured,
+     get_metrics_as_dicts_not_configured,
+     get_cluster_metrics_not_configured].
 
 domain_admin_metrics_tests() ->
     [domain_admin_get_metrics,
@@ -75,8 +86,15 @@ init_per_group(metrics_http, Config) ->
 init_per_group(metrics_cli, Config) ->
     graphql_helper:init_admin_cli(Config);
 init_per_group(domain_admin_metrics, Config) ->
-    graphql_helper:init_domain_admin_handler(Config).
+    graphql_helper:init_domain_admin_handler(Config);
+init_per_group(exometer_not_configured, Config) ->
+    ExometerOpts = rpc(mim(), mongoose_config, get_opt, [[instrumentation, exometer]]),
+    ok = rpc(mim(), mongoose_instrument, remove_handler, [exometer]),
+    [{exometer_opts, ExometerOpts} | Config].
 
+end_per_group(exometer_not_configured, Config) ->
+    ok = rpc(mim(), mongoose_instrument, add_handler,
+             [exometer, proplists:get_value(exometer_opts, Config)]);
 end_per_group(_GroupName, _Config) ->
     graphql_helper:clean().
 
@@ -87,6 +105,10 @@ init_per_testcase(get_cets_system = CaseName, Config) ->
          false ->
              {skip, cets_not_enabled}
      end;
+init_per_testcase(get_cluster_metrics_when_rpc_crashes = CaseName, Config) ->
+     %% The mocked crash on mim2 is reported by mim1 when aggregating cluster metrics
+     cth_error_report:expect({what, metric_get_failed}, 1),
+     escalus:init_per_testcase(CaseName, Config);
 init_per_testcase(CaseName, Config) ->
      escalus:init_per_testcase(CaseName, Config).
 
@@ -153,6 +175,11 @@ get_metrics_by_name_empty_string(Config) ->
 
 get_metrics_by_nonexistent_name(Config) ->
     Result = get_metrics([<<"not_existing">>], Config),
+    ParsedResult = get_ok_value([data, metric, getMetrics], Result),
+    [] = ParsedResult.
+
+get_metrics_by_never_registered_name_segment(Config) ->
+    Result = get_metrics([<<"zzz_never_registered_metric_segment_9f3a1b">>], Config),
     ParsedResult = get_ok_value([data, metric, getMetrics], Result),
     [] = ParsedResult.
 
@@ -231,8 +258,23 @@ get_metrics_as_dicts_with_key_one(Config) ->
     [#{<<"key">> := <<"one">>, <<"value">> := One}] = maps:get(SentName, Map),
     ?assert(is_integer(One)).
 
+get_metrics_as_dicts_with_percentile_key(Config) ->
+    Result = get_metrics_as_dicts_with_keys([~"50"], Config),
+    ParsedResult = get_ok_value([data, metric, getMetricsAsDicts], Result),
+    Map = dict_objects_to_map(ParsedResult),
+    RecvName = [metric_host_type(), ~"xmpp_element_in", ~"c2s", ~"byte_size"],
+    [#{~"key" := ~"50", ~"value" := P50}] = maps:get(RecvName, Map),
+    ?assert(is_integer(P50)).
+
 get_metrics_as_dicts_with_nonexistent_key(Config) ->
     Result = get_metrics_as_dicts_with_keys([<<"not_existing">>], Config),
+    ParsedResult = get_ok_value([data, metric, getMetricsAsDicts], Result),
+    Map = dict_objects_to_map(ParsedResult),
+    RecvName = [metric_host_type(), <<"xmpp_element_in">>, <<"c2s">>, <<"byte_size">>],
+    [] = maps:get(RecvName, Map).
+
+get_metrics_as_dicts_with_never_registered_key(Config) ->
+    Result = get_metrics_as_dicts_with_keys([<<"zzz_never_registered_metric_key_9f3a1b">>], Config),
     ParsedResult = get_ok_value([data, metric, getMetricsAsDicts], Result),
     Map = dict_objects_to_map(ParsedResult),
     RecvName = [metric_host_type(), <<"xmpp_element_in">>, <<"c2s">>, <<"byte_size">>],
@@ -293,10 +335,7 @@ get_mim2_cluster_metrics(Config) ->
 
 get_cluster_metrics_for_nonexistent_nodes(Config) ->
     Result = get_cluster_metrics_as_dicts_for_nodes([<<"nonexistent">>], Config),
-    ParsedResult = get_ok_value([data, metric, getClusterMetricsAsDicts], Result),
-    [#{<<"node">> := _, <<"result">> := ResList}] = ParsedResult,
-    [#{<<"dict">> := [], <<"name">> := ErrorResult}] = ResList,
-    ?assert(ErrorResult == [<<"error">>, <<"nodedown">>]).
+    ?assertNotEqual(nomatch, binary:match(get_coercion_err_msg(Result), <<"unknown_node">>)).
 
 get_cluster_metrics_by_nonexistent_name(Config) ->
     Result = get_cluster_metrics_as_dicts_by_name([<<"nonexistent">>], Config),
@@ -343,10 +382,35 @@ get_cluster_metrics_empty_strings(Config) ->
     [#{<<"node">> := Node, <<"result">> := [_|_]}] = ParsedResult2,
     %% Node is an empty string
     Result3 = get_cluster_metrics_as_dicts([<<"_">>], [<<"median">>], [<<>>], Config),
-    ParsedResult3 = get_ok_value([data, metric, getClusterMetricsAsDicts], Result3),
-    [#{<<"node">> := _, <<"result">> := ResList}] = ParsedResult3,
-    [#{<<"dict">> := [], <<"name">> := ErrorResult}] = ResList,
-    ?assert(ErrorResult == [<<"error">>, <<"nodedown">>]).
+    ?assertNotEqual(nomatch, binary:match(get_coercion_err_msg(Result3), <<"empty_node_name">>)).
+
+%% The CLI prints the error logged on RPC failure, so that case is HTTP only
+get_cluster_metrics_when_rpc_crashes(Config) ->
+    Mim2 = distributed_helper:mim2(),
+    Node2 = atom_to_binary(maps:get(node, Mim2)),
+    ok = rpc(Mim2, meck, new, [mongoose_instrument_exometer, [passthrough, no_link]]),
+    try
+        ok = rpc(Mim2, meck, expect, [mongoose_instrument_exometer, get_metric_values, 1,
+                                      meck:raise(error, simulated)]),
+        Result = get_cluster_metrics_as_dicts_for_nodes([Node2], Config),
+        ?assertEqual(<<"metric_get_failed">>, get_err_code(Result)),
+        ?assertEqual(<<"Failed to get metrics">>, get_err_msg(Result)),
+        ?assertEqual(Node2, graphql_helper:get_value([extensions, node],
+                                                     graphql_helper:get_error(1, Result))),
+        {_Code, Body} = Result,
+        ?assertEqual([null], graphql_helper:get_value([data, metric, getClusterMetricsAsDicts], Body))
+    after
+        rpc(Mim2, meck, unload, [mongoose_instrument_exometer])
+    end.
+
+get_metrics_not_configured(Config) ->
+    get_not_loaded(get_metrics(Config)).
+
+get_metrics_as_dicts_not_configured(Config) ->
+    get_not_loaded(get_metrics_as_dicts(Config)).
+
+get_cluster_metrics_not_configured(Config) ->
+    get_not_loaded(get_cluster_metrics_as_dicts(Config)).
 
 check_node_result_is_valid(ResList, MetricsAreGlobal) ->
     %% Check that result contains something

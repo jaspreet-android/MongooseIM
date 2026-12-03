@@ -83,21 +83,20 @@ parse(L) ->
                    {error, any()} | {ok, eldap_utils:filter()}.
 
 parse(L, SList) ->
-    case catch eldap_filter_yecc:parse(scan(binary_to_list(L), SList)) of
-        {'EXIT', _} = Err ->
-            {error, Err};
+    try eldap_filter_yecc:parse(scan(binary_to_list(L), SList)) of
         {error, {_, _, Msg}} ->
             {error, Msg};
         {ok, Result} ->
-            {ok, Result};
-        {regexp, Err} ->
-            {error, Err}
+            {ok, Result}
+    catch
+        _:Reason ->
+            {error, {'EXIT', Reason}}
     end.
 
 %%====================================================================
 %% Internal functions
 %%====================================================================
--define(do_scan(L), scan(Rest, <<>>, [{L, 1} | check(Buf, S) ++ Result], L, S)).
+-define(DO_SCAN(L), scan(Rest, <<>>, [{L, 1} | check(Buf, S) ++ Result], L, S)).
 
 
 -spec scan([byte()], _) -> [{atom(), 1} | {'str', 1, [any()]}].
@@ -109,23 +108,23 @@ scan(L, SList) ->
     atom(), S :: any()) -> [{atom(), 1} | {'str', 1, [any()]}].
 scan("=*)" ++ Rest, Buf, Result, '(', S) ->
     scan(Rest, <<>>, [{')', 1}, {'=*', 1} | check(Buf, S) ++ Result], ')', S);
-scan(":dn" ++ Rest, Buf, Result, '(', S) -> ?do_scan(':dn');
-scan(":=" ++ Rest, Buf, Result, '(', S) -> ?do_scan(':=');
-scan(":=" ++ Rest, Buf, Result, ':dn', S) -> ?do_scan(':=');
-scan(":=" ++ Rest, Buf, Result, ':', S) -> ?do_scan(':=');
-scan("~=" ++ Rest, Buf, Result, '(', S) -> ?do_scan('~=');
-scan(">=" ++ Rest, Buf, Result, '(', S) -> ?do_scan('>=');
-scan("<=" ++ Rest, Buf, Result, '(', S) -> ?do_scan('<=');
-scan("="  ++ Rest, Buf, Result, '(', S) -> ?do_scan('=');
-scan(":"  ++ Rest, Buf, Result, '(', S) -> ?do_scan(':');
-scan(":"  ++ Rest, Buf, Result, ':dn', S) -> ?do_scan(':');
-scan("&"  ++ Rest, Buf, Result, '(', S) when Buf==<<"">> -> ?do_scan('&');
-scan("|"  ++ Rest, Buf, Result, '(', S) when Buf==<<"">> -> ?do_scan('|');
-scan("!"  ++ Rest, Buf, Result, '(', S) when Buf==<<"">> -> ?do_scan('!');
-scan("*"  ++ Rest, Buf, Result, '*', S) -> ?do_scan('*');
-scan("*"  ++ Rest, Buf, Result, '=', S) -> ?do_scan('*');
-scan("("  ++ Rest, Buf, Result, _, S) -> ?do_scan('(');
-scan(")"  ++ Rest, Buf, Result, _, S) -> ?do_scan(')');
+scan(":dn" ++ Rest, Buf, Result, '(', S) -> ?DO_SCAN(':dn');
+scan(":=" ++ Rest, Buf, Result, '(', S) -> ?DO_SCAN(':=');
+scan(":=" ++ Rest, Buf, Result, ':dn', S) -> ?DO_SCAN(':=');
+scan(":=" ++ Rest, Buf, Result, ':', S) -> ?DO_SCAN(':=');
+scan("~=" ++ Rest, Buf, Result, '(', S) -> ?DO_SCAN('~=');
+scan(">=" ++ Rest, Buf, Result, '(', S) -> ?DO_SCAN('>=');
+scan("<=" ++ Rest, Buf, Result, '(', S) -> ?DO_SCAN('<=');
+scan("="  ++ Rest, Buf, Result, '(', S) -> ?DO_SCAN('=');
+scan(":"  ++ Rest, Buf, Result, '(', S) -> ?DO_SCAN(':');
+scan(":"  ++ Rest, Buf, Result, ':dn', S) -> ?DO_SCAN(':');
+scan("&"  ++ Rest, Buf, Result, '(', S) when Buf == <<"">> -> ?DO_SCAN('&');
+scan("|"  ++ Rest, Buf, Result, '(', S) when Buf == <<"">> -> ?DO_SCAN('|');
+scan("!"  ++ Rest, Buf, Result, '(', S) when Buf == <<"">> -> ?DO_SCAN('!');
+scan("*"  ++ Rest, Buf, Result, '*', S) -> ?DO_SCAN('*');
+scan("*"  ++ Rest, Buf, Result, '=', S) -> ?DO_SCAN('*');
+scan("("  ++ Rest, Buf, Result, _, S) -> ?DO_SCAN('(');
+scan(")"  ++ Rest, Buf, Result, _, S) -> ?DO_SCAN(')');
 scan([Letter | Rest], Buf, Result, PreviosAtom, S) ->
     scan(Rest, <<Buf/binary, Letter>>, Result, PreviosAtom, S);
 scan([], Buf, Result, _, S) ->

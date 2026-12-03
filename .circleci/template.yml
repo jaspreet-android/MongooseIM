@@ -5,14 +5,15 @@ references:
   # Available cimg-erlang images: https://hub.docker.com/r/erlangsolutions/erlang/tags?name=cimg
   # You could need to trigger a pipeline to create a Docker image:
   # https://github.com/esl/cimg-erlang#trigger-build-using-trigger-pipeline-on-circleci
-  - &LATEST_OTP_VERSION 28.0.2
-  - &OTP27 erlangsolutions/erlang:cimg-27.3.4.2
-  - &OTP28 erlangsolutions/erlang:cimg-28.0.2
+  - &LATEST_OTP erlangsolutions/erlang:cimg-29.0.3
+  - &LEGACY_OTP erlangsolutions/erlang:cimg-28.4.2
   - &ENTRYPOINT ["/bin/sh", "-c", "eval ${INSTALL_DEPS_CMD:-echo} && echo __INJECT_FILES__ | eval ${BASE32DEC:-base32 --decode} | bash"]
   # Caches created via the save_cache step are stored for up to 15 days
   - &CERT_KEY certs-cache-{{ checksum "certs_cache_key" }}-v3
   - &DEPS_CACHE_KEY deps-cache-{{ checksum "rebar.lock" }}-{{ checksum "big_tests/rebar.lock" }}-__REBAR_PLUGINS_HASH__-{{ checksum "otp_version" }}-v5
   - &BUILD_CACHE_KEY build-cache-{{ .Branch }}-{{ .Revision }}-{{ checksum "otp_version" }}-v6
+  - &SAFE_BINARY_CACHE_KEY safe-binary-cache-{{ checksum "safe.lock" }}-v1
+  - &SAFE_STATE_CACHE_KEY safe-state-cache-{{ .Branch }}-{{ .Revision }}-{{ checksum "otp_version" }}-v1
 
 # list of references to be used inside executors block
 containers:
@@ -103,13 +104,15 @@ containers:
   - &redis_container
     image: redis:__REDIS_VERSION__
     environment:
-      - OLD_ENTRYPOINT: "redis-server --tls-port 6379 --port 0 --tls-cert-file /certs/cert.pem --tls-key-file /certs/privkey.pem --tls-ca-cert-file /certs/cacert.pem --tls-auth-clients no"
+      - OLD_ENTRYPOINT: "redis-server --tls-port 6379 --port 0 --tls-cert-file /certs/cert.pem --tls-key-file /certs/privkey.pem --tls-ca-cert-file /certs/cacert.pem --tls-auth-clients no --aclfile /etc/redis/users.acl"
       - ENV_FILE_CERT_PATH: "/certs/cert.pem"
       - ENV_FILE_CERT_DATA: "__MIM_CERT__"
       - ENV_FILE_KEY_PATH: "/certs/privkey.pem"
       - ENV_FILE_KEY_DATA: "__MIM_KEY__"
       - ENV_FILE_CACERT_PATH: "/certs/cacert.pem"
       - ENV_FILE_CACERT_DATA: "__DB_CACERT__"
+      - ENV_FILE_ACL_PATH: "/etc/redis/users.acl"
+      - ENV_FILE_ACL_DATA: "__REDIS_ACL__"
     entrypoint: *ENTRYPOINT
   - &rabbit_container
     image: rabbitmq:__RMQ_VERSION__
@@ -124,12 +127,11 @@ containers:
       - ENV_FILE_CACERT_PATH: "/certs/cacert.pem"
       - ENV_FILE_CACERT_DATA: "__DB_CACERT__"
     entrypoint: *ENTRYPOINT
-  - &minio_container
-    image: minio/minio:__MINIO_VERSION__
+  - &rustfs_container
+    image: rustfs/rustfs:__RUSTFS_VERSION__
     environment:
-      - MINIO_ACCESS_KEY: "AKIAIAOAONIULXQGMOUA"
-      - MINIO_SECRET_KEY: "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"
-    command: ["server", "/data"]
+      - RUSTFS_ACCESS_KEY: "AKIAIAOAONIULXQGMOUA"
+      - RUSTFS_SECRET_KEY: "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"
   - &elasticsearch_container
     image: docker.elastic.co/elasticsearch/elasticsearch:__ELASTICSEARCH_VERSION__
     environment:
@@ -161,7 +163,7 @@ containers:
       - BASE32DEC: "__PYTHON2_BASE32_DEC__"
     entrypoint: *ENTRYPOINT
   - &cassandra_proxy_container
-    image: emicklei/zazkia
+    image: emicklei/zazkia:0.6
     environment:
       - OLD_ENTRYPOINT: "./zazkia -v -f /data/zazkia-routes.json"
       - ENV_FILE_CFG_PATH: "/data/zazkia-routes.json"
@@ -171,75 +173,76 @@ containers:
     entrypoint: *ENTRYPOINT
 
 executors:
-  otp_27:
+  # latest
+  latest_otp:
     docker:
-      - image: *OTP27
+      - image: *LATEST_OTP
     resource_class: medium+
-  otp_28:
+  latest_otp_large:
     docker:
-      - image: *OTP28
-    resource_class: medium+
-  otp_27_redis:
+      - image: *LATEST_OTP
+    resource_class: large
+  latest_otp_redis:
     docker:
-      - image: *OTP27
+      - image: *LATEST_OTP
       - *redis_container
-  otp_28_redis:
+  latest_otp_redis_rustfs_rmq:
     docker:
-      - image: *OTP28
+      - image: *LATEST_OTP
       - *redis_container
-  otp_28_redis_minio_rmq:
-    docker:
-      - image: *OTP28
-      - *redis_container
-      - *minio_container
+      - *rustfs_container
       - *rabbit_container
-  otp_28_mysql_redis:
+  latest_otp_pgsql_redis:
     docker:
-      - image: *OTP28
-      - *redis_container
-      - *mysql_container
-      - *rabbit_container
-  otp_27_pgsql_redis:
-    docker:
-      - image: *OTP27
+      - image: *LATEST_OTP
       - *redis_container
       - *pgsql_container
-  otp_28_pgsql_redis:
+  latest_otp_cockroachdb_redis:
     docker:
-      - image: *OTP28
-      - *redis_container
-      - *pgsql_container
-  otp_28_cockroachdb_redis:
-    docker:
-      - image: *OTP28
+      - image: *LATEST_OTP
       - *redis_container
       - *cockroachdb_container
-  otp_27_ldap_redis:
+  latest_otp_mysql_redis:
     docker:
-      - image: *OTP27
+      - image: *LATEST_OTP
+      - *redis_container
+      - *mysql_container
+  latest_otp_ldap_redis:
+    docker:
+      - image: *LATEST_OTP
       - *redis_container
       - *ldap_container
-  otp_28_ldap_redis:
+  latest_otp_elasticsearch_cassandra_redis:
     docker:
-      - image: *OTP28
-      - *redis_container
-      - *ldap_container
-  otp_28_elasticsearch_cassandra:
-    docker:
-      - image: *OTP28
+      - image: *LATEST_OTP
       - *redis_container
       - *elasticsearch_container
       - *cassandra_container
       - *cassandra_proxy_container
-  otp_28_arm64:
+  # latest (arm)
+  latest_otp_arm64:
     docker:
-      - image: *OTP28
+      - image: *LATEST_OTP
     resource_class: arm.medium
-  otp_28_redis_arm64:
+  latest_otp_redis_arm64:
     docker:
-      - image: *OTP28
+      - image: *LATEST_OTP
       - *redis_container
     resource_class: arm.medium
+  # legacy
+  legacy_otp:
+    docker:
+      - image: *LEGACY_OTP
+    resource_class: medium+
+  legacy_otp_redis:
+    docker:
+      - image: *LEGACY_OTP
+      - *redis_container
+  legacy_otp_pgsql_redis:
+    docker:
+      - image: *LEGACY_OTP
+      - *redis_container
+      - *pgsql_container
 commands:
   fetch_build_packages:
     steps:
@@ -256,7 +259,7 @@ commands:
       - run:
           name: Get and compile deps
           command: |
-            tools/configure with-all
+            tools/configure
             tools/build-deps.sh
       - run:
           name: Get and compile big_tests deps
@@ -338,6 +341,8 @@ commands:
           name: Smoke testing
           command: |
             source tools/circleci-prepare-mongooseim-docker.sh
+            docker login -u ${DOCKERHUB_USER} -p ${DOCKERHUB_PASS}
+
             ./smoke_test.sh
   upload_results_to_aws:
     steps:
@@ -366,22 +371,21 @@ commands:
           command: |
               tools/circle-publish-github-comment.sh
 
-  maybe_prepare_minio:
+  presets_to_dbs:
     steps:
       - run:
-          name: Install minio client, prepare minio
-          environment:
-            - MINIO_HOSTNAME: "mongooseim-minio"
-            - MINIO_ACCESS_KEY: "AKIAIAOAONIULXQGMOUA"
-            - MINIO_SECRET_KEY: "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"
-            - MINIO_BUCKET: "mybucket"
+          name: Presets to databases
           command: |
-            if [[ "$DB" == *minio* ]]; then
-                curl -sSL https://dl.minio.io/client/mc/release/linux-amd64/archive/mc.__MINIO_MC_VERSION__ -o ./mc
-                chmod +x ./mc
-                ./mc config host add ${MINIO_HOSTNAME} http://127.0.0.1:9000 ${MINIO_ACCESS_KEY} ${MINIO_SECRET_KEY}
-                ./mc mb ${MINIO_HOSTNAME}/${MINIO_BUCKET}
-                ./mc policy set download "${MINIO_HOSTNAME}/${MINIO_BUCKET}"
+            dbs="$(./tools/test_runner/presets_to_dbs.sh "$PRESET")"
+            echo "export DBS=\"$dbs\"" >> "$BASH_ENV"
+
+  maybe_prepare_rustfs:
+    steps:
+      - run:
+          name: Prepare RustFS bucket
+          command: |
+            if [[ "$DBS" == *rustfs* ]]; then
+                ./tools/prepare-rustfs-bucket.sh http://127.0.0.1:9000
             fi
 
   maybe_prepare_ldap:
@@ -389,7 +393,7 @@ commands:
       - run:
           name: Change port in test.config
           command: |
-            if [[ "$DB" == *ldap* ]]; then
+            if [[ "$DBS" == *ldap* ]]; then
               sed -i "s/connection.port = 3636/connection.port = 636/g" big_tests/test.config
             fi
 
@@ -398,7 +402,7 @@ commands:
       - run:
           name: Maybe create ElasticSearch schema
           command: |
-            if [[ "$DB" == *elasticsearch* ]]; then
+            if [[ "$DBS" == *elasticsearch* ]]; then
               tools/setup-elasticsearch.sh
             fi
 
@@ -429,6 +433,16 @@ commands:
           name: Prepare for cache
           command: bash -c 'echo $OTP_VERSION-$ARCH > otp_version'
 
+  setup_git_ssh:
+    steps:
+      - add_ssh_keys:
+          fingerprints:
+            - 5d:df:77:bb:43:9d:f2:ce:08:a5:88:06:70:c1:1d:3d # mongooseim-docker
+      - run:
+          name: Export GIT_SSH_COMMAND
+          command: |
+            echo "export GIT_SSH_COMMAND='ssh -i ~/.ssh/id_rsa_5ddf77bb439df2ce08a5880670c11d3d'" > "$BASH_ENV"
+
 jobs:
   # #########################
   # jobs in docker containers
@@ -441,11 +455,13 @@ jobs:
     steps:
       - checkout
       - setup_remote_docker
+      - setup_git_ssh
       - restore_prod_build: {arch: amd64}
       - restore_prod_build: {arch: arm64}
       - run:
           name: Execute Docker image build and upload
-          command: tools/circle-build-and-push-docker.sh
+          command: |
+            tools/circle-build-and-push-docker.sh
 
   docker_smoke_test:
     executor: << parameters.executor >>
@@ -454,6 +470,7 @@ jobs:
         type: executor
     steps:
       - setup_remote_docker
+      - setup_git_ssh
       - run_docker_smoke_test
 
   docs_build_deploy:
@@ -464,18 +481,11 @@ jobs:
       - restore_workspace
       - add_ssh_keys
       - run:
-          name: Build GraphQL static docs
-          command: |
-            npm install --global cheerio@1.0.0-rc.12 spectaql
-            npx spectaql -t doc/graphql-api -f admin-graphql-doc.html doc/graphql-api/Admin-GraphQL_spectaql.yml
-            npx spectaql -C -J -t doc/graphql-api -f user-graphql-doc.html doc/graphql-api/User-GraphQL_spectaql.yml
+          name: Install tools for building docs
+          command: tools/install-docs-tools.sh
       - run:
-          name: Test that docs build
-          command: |
-            pip3 install mkdocs
-            pip3 install mkdocs-material
-            pip3 install mkdocs-include-markdown-plugin
-            mkdocs build --strict
+          name: Build the docs
+          command: tools/build-docs.sh
       - when:
           condition:
             or:
@@ -505,7 +515,6 @@ jobs:
                 command: |
                   ssh-keyscan github.com >> ~/.ssh/known_hosts
                   git fetch git@github.com:esl/MongooseDocs.git gh-pages:gh-pages
-                  pip3 install mike
                   mike deploy $DOCS_TAG --remote git@github.com:esl/MongooseDocs.git --branch gh-pages --push
 
   build_in_docker:
@@ -575,15 +584,10 @@ jobs:
         default: default.spec
       preset:
         type: enum
-        enum: [internal_mnesia, mysql_redis, ldap_mnesia,
-               elasticsearch_and_cassandra_mnesia, pgsql_mnesia, pgsql_cets,
-               cockroachdb_cets]
+        enum: [cockroachdb_cets, mysql_cets, pgsql_cets, ldap_mnesia, elasticsearch_and_cassandra_mnesia,
+               internal_mnesia, pgsql_mnesia, pgsql_redis]
         description: Preset to run
         default: internal_mnesia
-      db:
-        type: string
-        description: Database to use
-        default: mnesia
       tls_dist:
         type: boolean
         description: Erlang distribution with TLS enabled
@@ -595,7 +599,6 @@ jobs:
     environment:
       TESTSPEC: <<parameters.spec>>
       PRESET: <<parameters.preset>>
-      DB: <<parameters.db>>
       TLS_DIST: <<parameters.tls_dist>>
       STORE_RESULTS: <<parameters.store_results>>
       SKIP_AUTO_COMPILE: true
@@ -605,7 +608,8 @@ jobs:
       - run:
           name: Wait for databases
           command: ./tools/circle-wait-for-db.sh
-      - maybe_prepare_minio
+      - presets_to_dbs
+      - maybe_prepare_rustfs
       - maybe_prepare_ldap
       - maybe_setup_elasticsearch
       - prepare_etc_hosts
@@ -660,6 +664,19 @@ jobs:
           command: |
             ./tools/test.sh -p dialyzer_only -s false
 
+  dialyzer_big_tests:
+    executor: << parameters.executor >>
+    parameters:
+      executor:
+        type: executor
+    parallelism: 1
+    steps:
+      - restore_workspace
+      - run:
+          name: Run Dialyzer on big tests
+          command: |
+            ./tools/test.sh -p dialyzer_big_tests -s false
+
   xref:
     executor: << parameters.executor >>
     parameters:
@@ -672,6 +689,49 @@ jobs:
           name: Run Xref
           command: |
             ./tools/test.sh -p xref_only -s false
+
+  elvis:
+    executor: << parameters.executor >>
+    parameters:
+      executor:
+        type: executor
+    parallelism: 1
+    steps:
+      - restore_workspace
+      - run:
+          name: Run Elvis
+          command: |
+            make elvis
+
+  safe:
+    executor: << parameters.executor >>
+    parameters:
+      executor:
+        type: executor
+    parallelism: 1
+    steps:
+      - restore_workspace
+      - restore_cache:
+          name: Maybe restore the SAFE engine
+          key: *SAFE_BINARY_CACHE_KEY
+      - restore_cache:
+          name: Maybe restore the SAFE semantic database
+          key: *SAFE_STATE_CACHE_KEY
+      - run:
+          name: Run SAFE
+          command: |
+            tools/test.sh -p safe_only
+      - save_cache:
+          name: Cache the SAFE engine
+          key: *SAFE_BINARY_CACHE_KEY
+          paths:
+            - ~/project/_build/safe
+      - save_cache:
+          name: Cache the SAFE semantic database
+          key: *SAFE_STATE_CACHE_KEY
+          paths:
+            - ~/.safe/data
+
   edoc:
     executor: << parameters.executor >>
     parameters:
@@ -685,41 +745,21 @@ jobs:
           command: |
             ./tools/test.sh -p edoc_only -s false
 
-  package:
-    parallelism: 1
-    executor: << parameters.executor >>
-    parameters:
-      executor:
-        type: executor
-      platform:
-        type: enum
-        enum: [debian-bookworm, debian-bullseye, debian-trixie, ubuntu-plucky, ubuntu-noble, ubuntu-jammy, ubuntu-focal, rockylinux-9, rockylinux-8, almalinux-9, almalinux-8]
-        description: Platform type
-      otp_version:
-        type: string
-        description: Version of Erlang/OTP to use
-        default: *LATEST_OTP_VERSION
-    environment:
-      pkg_PLATFORM: <<parameters.platform>>
-      pkg_OTP_VERSION: <<parameters.otp_version>>
-      PRESET: pkg
+  packages:
+    docker:
+      - image: cimg/base:stable
     steps:
       - checkout
-      - setup_remote_docker
       - run:
-          name: Build package
+          name: Trigger packages
           command: |
-            ./tools/test.sh -p pkg -s false
+            pipeline_id="$(./tools/circleci-pipeline.sh "${CIRCLE_TAG:-$CIRCLE_BRANCH}")"
+
+            echo "export PIPELINE_ID=$pipeline_id" >> "$BASH_ENV"
       - run:
-          name: Verify package architecture
+          name: Wait for pipeline
           command: |
-            ./tools/circle-install-packages.sh rpm
-            ./tools/pkg/verify_arch.sh
-      - run:
-          name: Publish package
-          command: |
-            if [ -n "${CIRCLE_TAG}" ]; then tools/circle-install-packages.sh gh; fi
-            ./tools/pkg/publish.sh
+            ./tools/circleci-wait-pipeline.sh "$PIPELINE_ID"
 
 filters:
   - &all_tags
@@ -741,364 +781,144 @@ workflows:
           name: build_and_deploy_docs
           context: mongooseim-org
           requires:
-            - otp_28_docker
+            - latest_otp_docker
           filters: &release_tags
             tags:
               only: /^\d+\.\d+\.\d+/
       # ============= PACKAGES =============
-      - package:
-          name: debian-bookworm
-          executor: otp_28
-          platform: debian-bookworm
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: debian-bookworm-arm64
-          executor: otp_28_arm64
-          platform: debian-bookworm
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: debian-bullseye
-          executor: otp_28
-          platform: debian-bullseye
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: debian-bullseye-arm64
-          executor: otp_28_arm64
-          platform: debian-bullseye
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: debian-trixie
-          executor: otp_28
-          platform: debian-trixie
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: debian-trixie-arm64
-          executor: otp_28_arm64
-          platform: debian-trixie
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: ubuntu-plucky
-          executor: otp_28
-          platform: ubuntu-plucky
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: ubuntu-plucky-arm64
-          executor: otp_28_arm64
-          platform: ubuntu-plucky
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: ubuntu-noble
-          executor: otp_28
-          platform: ubuntu-noble
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: ubuntu-noble-arm64
-          executor: otp_28_arm64
-          platform: ubuntu-noble
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: ubuntu-jammy
-          executor: otp_28
-          platform: ubuntu-jammy
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: ubuntu-jammy-arm64
-          executor: otp_28_arm64
-          platform: ubuntu-jammy
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: ubuntu-focal
-          executor: otp_28
-          platform: ubuntu-focal
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: ubuntu-focal-arm64
-          executor: otp_28_arm64
-          platform: ubuntu-focal
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: rockylinux-9
-          executor: otp_28
-          platform: rockylinux-9
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: rockylinux-9-arm64
-          executor: otp_28_arm64
-          platform: rockylinux-9
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: rockylinux-8
-          executor: otp_28
-          platform: rockylinux-8
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: rockylinux-8-arm64
-          executor: otp_28_arm64
-          platform: rockylinux-8
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: almalinux-9
-          executor: otp_28
-          platform: almalinux-9
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: almalinux-9-arm64
-          executor: otp_28_arm64
-          platform: almalinux-9
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: almalinux-8
-          executor: otp_28
-          platform: almalinux-8
-          context: mongooseim-org
-          filters: *all_tags_and_master
-      - package:
-          name: almalinux-8-arm64
-          executor: otp_28_arm64
-          platform: almalinux-8
+      - packages:
+          name: packages
           context: mongooseim-org
           filters: *all_tags_and_master
       # ======== BASE DOCKER BUILDS ========
       - build_in_docker:
-          name: otp_28_docker
-          executor: otp_28
+          name: latest_otp_docker
+          executor: latest_otp
           context: mongooseim-org
           build_prod: true
           filters: *all_tags
       - build_in_docker:
-          name: otp_27_docker
-          executor: otp_27
+          name: legacy_otp_docker
+          executor: legacy_otp
           context: mongooseim-org
           build_prod: false
           filters: *all_tags
       - build_in_docker:
-          name: otp_28_docker_arm64
-          executor: otp_28_arm64
+          name: latest_otp_docker_arm64
+          executor: latest_otp_arm64
           context: mongooseim-org
           build_prod: true
           arch: arm64
           filters: *all_tags
       # ============= DIALYZER =============
       - dialyzer:
-          name: dialyzer_27
-          executor: otp_27
+          name: dialyzer_legacy
+          executor: legacy_otp
           context: mongooseim-org
           requires:
-            - otp_27_docker
+            - legacy_otp_docker
           filters: *all_tags
       - dialyzer:
-          name: dialyzer_28
-          executor: otp_28
+          name: dialyzer_latest
+          executor: latest_otp
           context: mongooseim-org
           requires:
-            - otp_28_docker
+            - latest_otp_docker
+          filters: *all_tags
+      - dialyzer_big_tests:
+          name: dialyzer_latest_big_tests
+          executor: latest_otp_large
+          context: mongooseim-org
+          requires:
+            - latest_otp_docker
           filters: *all_tags
       # ============= XREF =============
       - xref:
           name: xref
-          executor: otp_28
+          executor: latest_otp
           context: mongooseim-org
           requires:
-            - otp_28_docker
+            - latest_otp_docker
+          filters: *all_tags
+      # ============= ELVIS =============
+      - elvis:
+          name: elvis
+          executor: latest_otp
+          context: mongooseim-org
+          requires:
+            - latest_otp_docker
+          filters: *all_tags
+      # ============= SAFE (security scan) =============
+      - safe:
+          name: safe
+          executor: latest_otp
+          context: mongooseim-org
+          requires:
+            - latest_otp_docker
           filters: *all_tags
       # ============= EDOC =============
       - edoc:
           name: edoc
-          executor: otp_28
+          executor: latest_otp
           context: mongooseim-org
           requires:
-            - otp_28_docker
+            - latest_otp_docker
           filters: *all_tags
       # ============= SMALL TESTS =============
       - small_tests_in_docker:
-          name: small_tests_27
-          executor: otp_27_redis
+          name: small_tests_legacy
+          executor: legacy_otp_redis
           context: mongooseim-org
           requires:
-            - otp_27_docker
+            - legacy_otp_docker
           filters: *all_tags
       - small_tests_in_docker:
-          name: small_tests_28
-          executor: otp_28_redis
+          name: small_tests_latest
+          executor: latest_otp_redis
           context: mongooseim-org
           requires:
-            - otp_28_docker
+            - latest_otp_docker
           filters: *all_tags
       - small_tests_in_docker:
-          name: small_tests_28_arm64
-          executor: otp_28_redis_arm64
+          name: small_tests_latest_arm64
+          executor: latest_otp_redis_arm64
           context: mongooseim-org
           requires:
-            - otp_28_docker_arm64
+            - latest_otp_docker_arm64
           filters: *all_tags
       # ============= BIG TESTS =============
-      - big_tests_in_docker:
-          name: internal_mnesia_28
-          executor: otp_28_redis_minio_rmq
-          context: mongooseim-org
-          preset: internal_mnesia
-          db: "mnesia minio"
-          tls_dist: true
-          requires:
-            - otp_28_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: cockroachdb_cets_28
-          executor: otp_28_cockroachdb_redis
-          context: mongooseim-org
-          preset: cockroachdb_cets
-          db: "mnesia cockroachdb cets"
-          requires:
-            - otp_28_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: pgsql_cets_28
-          executor: otp_28_pgsql_redis
-          context: mongooseim-org
-          preset: pgsql_cets
-          db: "mnesia postgres cets"
-          requires:
-            - otp_28_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: mysql_redis_28
-          executor: otp_28_mysql_redis
-          context: mongooseim-org
-          preset: mysql_redis
-          requires:
-            - otp_28_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: dynamic_domains_mysql_redis_28
-          spec: dynamic_domains.spec
-          executor: otp_28_mysql_redis
-          context: mongooseim-org
-          preset: mysql_redis
-          requires:
-            - otp_28_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: pgsql_mnesia_27
-          executor: otp_27_pgsql_redis
-          context: mongooseim-org
-          preset: pgsql_mnesia
-          requires:
-            - otp_27_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: pgsql_mnesia_28
-          executor: otp_28_pgsql_redis
-          context: mongooseim-org
-          preset: pgsql_mnesia
-          requires:
-            - otp_28_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: dynamic_domains_pgsql_mnesia_28
-          spec: dynamic_domains.spec
-          executor: otp_28_pgsql_redis
-          context: mongooseim-org
-          preset: pgsql_mnesia
-          requires:
-            - otp_28_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: dynamic_domains_pgsql_mnesia_27
-          spec: dynamic_domains.spec
-          executor: otp_27_pgsql_redis
-          context: mongooseim-org
-          preset: pgsql_mnesia
-          requires:
-            - otp_27_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: ldap_mnesia_27
-          executor: otp_27_ldap_redis
-          context: mongooseim-org
-          preset: ldap_mnesia
-          db: "ldap redis"
-          requires:
-            - otp_27_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: ldap_mnesia_28
-          executor: otp_28_ldap_redis
-          context: mongooseim-org
-          preset: ldap_mnesia
-          db: "ldap redis"
-          requires:
-            - otp_28_docker
-          filters: *all_tags
-      - big_tests_in_docker:
-          name: elasticsearch_and_cassandra_28
-          spec: mam.spec
-          executor: otp_28_elasticsearch_cassandra
-          context: mongooseim-org
-          preset: elasticsearch_and_cassandra_mnesia
-          db: "elasticsearch cassandra"
-          requires:
-            - otp_28_docker
-          filters: *all_tags
+#__BIG_TESTS__
       # ============= DOCKER IMAGE BUILD & UPLOAD =============
       - docker_image:
           name: docker_build_and_ship
-          executor: otp_28
+          executor: latest_otp
           context: mongooseim-org
           requires:
 
-            - small_tests_27
-            - ldap_mnesia_27
-            - pgsql_mnesia_27
-            - dynamic_domains_pgsql_mnesia_27
-            - dialyzer_27
+            - small_tests_legacy
+            - dialyzer_legacy
 
-            - small_tests_28
-            - internal_mnesia_28
-            - pgsql_cets_28
-            - cockroachdb_cets_28
-            - pgsql_mnesia_28
-            - mysql_redis_28
-            - ldap_mnesia_28
-            - elasticsearch_and_cassandra_28
-            - dynamic_domains_pgsql_mnesia_28
-            - dynamic_domains_mysql_redis_28
-            - dialyzer_28
-            - small_tests_28_arm64
+            - small_tests_latest
+            - dialyzer_latest
+            - small_tests_latest_arm64
+
+#__BIG_TESTS_LIST__
 
             - xref
+            - elvis
             - edoc
 
           filters: *all_tags
       - docker_smoke_test:
           name: docker_smoke_test
-          executor: otp_28
+          executor: latest_otp
           context: mongooseim-org
           requires:
             - docker_build_and_ship
           filters: *all_tags
       - docker_smoke_test:
           name: docker_smoke_test_arm64
-          executor: otp_28_arm64
+          executor: latest_otp_arm64
           context: mongooseim-org
           requires:
             - docker_build_and_ship

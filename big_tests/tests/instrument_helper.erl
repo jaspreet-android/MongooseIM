@@ -4,7 +4,10 @@
 -module(instrument_helper).
 
 %% API for setup and teardown in test suites
--export([declared_events/1, declared_events/2, start/1, start/2, stop/0]).
+-export([declared_events/1, declared_events/2,
+         start/1, start/2, stop/0,
+         ensure_frequent_probes/1,
+         restore_probe_interval/1]).
 
 %% API for assertions in test cases
 -export([assert/3, assert_one/3, assert_not_emitted/3, assert_not_emitted/2, assert_not_emitted/1,
@@ -23,6 +26,10 @@
 -type check_fun() :: fun((measurements()) -> boolean()).
 -type event_count() :: non_neg_integer() | positive.
 -type opts() :: #{min_timestamp => integer(),
+                  retries => non_neg_integer(),
+                  delay => non_neg_integer(),
+                  expected_count => event_count()}.
+-type fullopts() :: #{min_timestamp := integer(),
                   retries := non_neg_integer(),
                   delay := non_neg_integer(),
                   expected_count := event_count()}.
@@ -64,6 +71,13 @@ stop() ->
     ct:log("Tested instrumentation events:~n~p", [lists:sort(Tested)]),
     verify_unlogged((Untested -- Logged) -- Negative),
     verify_logged_but_untested((Logged -- Tested) -- Negative).
+
+ensure_frequent_probes(Config) ->
+    mongoose_helper:backup_and_set_config_option(
+        Config, [instrumentation, probe_interval], 1).
+
+restore_probe_interval(Config) ->
+    mongoose_helper:restore_config_option(Config, [instrumentation, probe_interval]).
 
 %% API for assertions in test cases
 
@@ -120,11 +134,10 @@ timestamp() ->
 
 %% Internal functions
 
--spec default_opts() -> opts().
 default_opts() ->
     #{retries => 0, delay => timer:seconds(1), expected_count => positive}.
 
--spec assert_loop(event_name(), labels(), check_fun(), opts()) -> ok.
+-spec assert_loop(event_name(), labels(), check_fun(), fullopts()) -> ok.
 assert_loop(EventName, Labels, CheckF, Opts) ->
     #{retries := Retries, expected_count := ExpectedCount, delay := Delay} = Opts,
     All = case Opts of

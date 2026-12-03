@@ -43,7 +43,8 @@ all() ->
      xmpp_stanzas_counts_are_reported,
      config_type_is_reported,
      {group, module_opts},
-     {group, log_transparency}
+     {group, log_transparency},
+     {group, exometer_instrumentation}
     ].
 
 groups() ->
@@ -57,7 +58,10 @@ groups() ->
                              in_config_unmodified_logs_request_for_agreement,
                              in_config_with_explicit_no_report_goes_off_silently,
                              in_config_with_explicit_reporting_goes_on_silently
-                            ]}
+                            ]},
+     {exometer_instrumentation, [], [
+                           xmpp_stanzas_counts_are_reported
+                          ]}
     ].
 
 -define(APPS, [inets, crypto, ssl, ranch, cowlib, cowboy]).
@@ -86,6 +90,13 @@ init_per_group(log_transparency, Config) ->
     logger_ct_backend:start(),
     logger_ct_backend:capture(warning),
     Config;
+init_per_group(exometer_instrumentation, Config) ->
+    %% Disable prometheus to test exometer
+    %% (the default config has both prometheus and exometer enabled,
+    %% but prometheus takes precedence in detect_metrics_module/0)
+    InstrumentationConfig = mongoose_helper:successful_rpc(mongoose_config, get_opt, [instrumentation]),
+    ExometerOnlyConfig = maps:remove(prometheus, InstrumentationConfig),
+    mongoose_helper:backup_and_set_config_option(Config, instrumentation, ExometerOnlyConfig);
 init_per_group(_GroupName, Config) ->
     Config.
 
@@ -94,6 +105,8 @@ end_per_group(module_opts, Config) ->
 end_per_group(log_transparency, Config) ->
     logger_ct_backend:stop_capture(),
     Config;
+end_per_group(exometer_instrumentation, Config) ->
+    mongoose_helper:restore_config(Config);
 end_per_group(_GroupName, Config) ->
     Config.
 
@@ -103,6 +116,9 @@ init_per_testcase(system_metrics_are_not_reported_when_not_allowed, Config) ->
     delete_prev_client_id(mim()),
     Config;
 init_per_testcase(all_clustered_mongooses_report_the_same_client_id, Config) ->
+    %% Joining the cluster restarts CETS, so its tasks waiting for RDBMS lose
+    %% the process they monitor.
+    cth_error_report:expect({what, task_failed}),
     create_events_collection(),
     distributed_helper:add_node_to_cluster(mim2(), Config),
     enable_system_metrics(mim()),
@@ -210,7 +226,6 @@ module_opts_are_reported(_Config) ->
     wait_helper:wait_until(fun are_modules_reported/0, true),
     Backend = mongoose_helper:mnesia_or_rdbms_backend(),
     MemBackend = ct_helper:get_internal_database(),
-    check_module_backend(mod_bosh, MemBackend),
     check_module_backend(mod_event_pusher, push),
     check_module_backend(mod_event_pusher_push, Backend),
     check_module_backend(mod_http_upload, s3),
@@ -221,7 +236,7 @@ module_opts_are_reported(_Config) ->
     check_module_backend(mod_offline, Backend),
     check_module_backend(mod_privacy, Backend),
     check_module_backend(mod_private, Backend),
-    check_module_backend(mod_pubsub, Backend),
+    check_module_backend(mod_pubsub_old, Backend),
     check_module_opt(mod_push_service_mongoosepush, <<"api_version">>, <<"v3">>),
     check_module_backend(mod_roster, Backend),
     check_module_backend(mod_vcard, Backend).
@@ -333,8 +348,7 @@ required_modules(CaseName) ->
 modules_to_test(module_opts_are_reported) ->
     Backend = mongoose_helper:mnesia_or_rdbms_backend(),
     MemBackend = ct_helper:get_internal_database(),
-    [required_module(mod_bosh, #{backend => MemBackend}),
-     required_module(mod_event_pusher,
+    [required_module(mod_event_pusher,
                      #{push => config([modules, mod_event_pusher, push], #{backend => Backend})}),
      required_module(mod_http_upload, s3),
      required_module(mod_last, Backend),
@@ -343,7 +357,7 @@ modules_to_test(module_opts_are_reported) ->
      required_module(mod_offline, Backend),
      required_module(mod_privacy, Backend),
      required_module(mod_private, Backend),
-     required_module(mod_pubsub, Backend),
+     required_module(mod_pubsub_old, Backend),
      required_module(mod_push_service_mongoosepush),
      required_module(mod_roster, Backend),
      required_module(mod_vcard, Backend)];

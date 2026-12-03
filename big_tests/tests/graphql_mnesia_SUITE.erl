@@ -49,6 +49,7 @@ admin_mnesia_tests() ->
      change_nodename_bad_file_error_test,
      get_info_test,
      get_all_info_test,
+     get_info_large_integer_test,
      install_fallback_error_test,
      set_master_test,
      set_master_self_test,
@@ -108,6 +109,15 @@ init_per_group(mnesia_not_configured, Config) ->
 end_per_group(_, _Config) ->
     graphql_helper:clean(),
     escalus_fresh:clean().
+
+init_per_testcase(backup_wrong_filename_test, Config) ->
+    cth_error_report:expect(~"Failed to abort backup"),
+    Config;
+init_per_testcase(backup_wrong_path_test, Config) ->
+    cth_error_report:expect(~"Failed to abort backup"),
+    Config;
+init_per_testcase(_CaseName, Config) ->
+    Config.
 
 skip_if_mnesia_not_configured(Config) ->
     case rpc_call(mongoose_config, lookup_opt, [[internal_databases, mnesia]]) of
@@ -282,6 +292,21 @@ get_info_test(Config) ->
             ok
     end, ParsedRes).
 
+%% Mnesia counters such as transaction_commits can exceed the 32-bit Int range
+get_info_large_integer_test(Config) ->
+    Key = <<"transaction_commits">>,
+    Value = 1 bsl 40,
+    ok = rpc(mim(), meck, new, [mnesia_api, [passthrough, no_link]]),
+    try
+        ok = rpc(mim(), meck, expect,
+                 [mnesia_api, mnesia_info, 1, {ok, [{ok, #{<<"result">> => Value, <<"key">> => Key}}]}]),
+        Res = get_info([Key], Config),
+        ?assertEqual([#{<<"result">> => Value, <<"key">> => Key}],
+                     get_ok_value([data, mnesia, systemInfo], Res))
+    after
+        rpc(mim(), meck, unload, [mnesia_api])
+    end.
+
 get_all_info_test(Config) ->
     Res = get_info(null, Config),
     ParsedRes = get_ok_value([data, mnesia, systemInfo], Res),
@@ -420,13 +445,13 @@ check_created_file(FullPath, ExpectedContent) ->
     delete_file(FullPath).
 
 create_file(FullPath) ->
-    file:open(FullPath, [write]),
-    file:close(FullPath).
+    {ok, File} = file:open(FullPath, [write]),
+    file:close(File).
 
 create_and_write_file(FullPath) ->
     {ok, File} = file:open(FullPath, [write]),
     io:format(File, "~s~n", ["TEST"]),
-    file:close(FullPath).
+    file:close(File).
 
 check_if_response_contains(Response, String) ->
     ParsedLoadRes = io_lib:format("~p", [Response]),

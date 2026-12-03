@@ -24,13 +24,13 @@
 -include("mongoose_config_spec.hrl").
 
 -type backend() :: http | push | rabbit | sns.
--type event() :: #user_status_event{} | #chat_event{} | #unack_msg_event{}.
+-type event() :: #user_status_event{} | #msg_event{} | #unack_msg_event{}.
 -type metadata() :: #{atom() => atom() | binary() | number()}.
 -type push_event_params() :: #{event := event()}.
 -type push_event_acc() :: #{acc := mongoose_acc:t(), metadata := metadata()}.
 -export_type([event/0, metadata/0, push_event_acc/0, push_event_params/0]).
 
--export([deps/2, start/2, stop/1, config_spec/0, push_event/2]).
+-export([deps/2, start/2, stop/1, config_spec/0, push_event/2, supported_features/0]).
 
 -export([config_metrics/1]).
 
@@ -89,3 +89,7 @@ backend_module(sns) -> mod_event_pusher_sns.
 
 all_backends() ->
     [http, push, rabbit, sns].
+
+-spec supported_features() -> [atom()].
+supported_features() ->
+    [dynamic_domains].

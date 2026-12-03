@@ -1,3 +1,5 @@
+# Release/Installation configuration
+
 ## Advanced release configuration
 
 It's now possible to install MongooseIM from source in two modes:
@@ -5,8 +7,6 @@ It's now possible to install MongooseIM from source in two modes:
 * `system` - it's used internally to generate Linux packages (.deb, .rpm)
 * `user`  - which is the default mode and used for testing on GitHub Actions and
     in development
-
-You can also build OS specific packages by using the tools in `[MongooseIM repo root]/tools/pkg` - refer to `README.md` therein.
 
 ### Configure script
 
@@ -60,7 +60,7 @@ Generated build configs:
 ```sh
 $ cat configure.out rel/configure.vars.config
 export MONGOOSEIM_CONFIGURED="yes"
-export APPS="mysql epgsql eredis nksip cqerl tirerl erlcloud"
+export APPS="mysql epgsql eredis cqerl tirerl erlcloud"
 export PREFIX="/tmp/mim-sandbox-system"
 export RELTOOL_VARS="rel/configure.vars.config"
 export SYSTEM="yes"

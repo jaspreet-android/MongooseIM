@@ -58,7 +58,6 @@
          get_session_ip/1,
          get_user_present_resources/1,
          get_raw_sessions/1,
-         is_offline/1,
          get_user_present_pids/2,
          get_user_present_resources_and_pids/1,
          sync/0,
@@ -66,7 +65,7 @@
          sessions_cleanup/1,
          terminate_session/2,
          sm_backend/0,
-         probe/2,
+         probe/3,
          start_probes/0,
          stop_probes/0
         ]).
@@ -111,6 +110,7 @@
                       info     :: info()
                      }.
 -type info() :: #{info_key() => any()}.
+-type user_status() :: {online, map()} | offline.
 
 -type backend() :: ejabberd_sm_mnesia | ejabberd_sm_redis | ejabberd_sm_cets.
 -type close_reason() :: resumed | normal | {replaced, pid()}.
@@ -122,7 +122,8 @@
               backend/0,
               close_reason/0,
               info/0,
-              info_key/0
+              info_key/0,
+              user_status/0
              ]).
 
 %% default value for the maximum number of user connections
@@ -147,7 +148,7 @@ start_link() ->
 
 
 %% You MUST NOT call this function from the big tests.
-%% In 99% you should call ejabberd_router:route/3 instead.
+%% In 99% you should call mongoose_router:route/1 instead.
 %% This function would fail for the first routed IQ.
 -spec route(From, To, Packet) -> Acc when
       From :: jid:jid(),
@@ -227,7 +228,7 @@ remove_info(JID, SID, Key) ->
 store_info_async(C2sData, SID, JID, Key, Value) ->
     Info = mongoose_c2s:get_info(C2sData),
     Info2 = update_info(Key, Value, Info),
-    Priority = mod_presence:get_old_priority(mod_presence:maybe_get_handler(C2sData)),
+    Priority = mongoose_c2s:get_session_priority(C2sData),
     set_session(SID, JID, Priority, Info2),
     mongoose_c2s:set_info(C2sData, Info2).
 
@@ -266,7 +267,7 @@ get_session_ip(JID) ->
             end
     end.
 
--spec get_session(JID) -> offline | session() when
+-spec get_session(JID) -> offline | #session{} when
       JID :: jid:jid().
 get_session(JID) ->
     #jid{luser = LUser, lserver = LServer, lresource = LResource} = JID,
@@ -277,7 +278,7 @@ get_session(JID) ->
             lists:max(Ss)
     end.
 
--spec get_raw_sessions(jid:jid()) -> [session()].
+-spec get_raw_sessions(jid:jid()) -> [#session{}].
 get_raw_sessions(#jid{luser = LUser, lserver = LServer}) ->
     clean_session_list(
       ejabberd_sm_backend:get_sessions(LUser, LServer)).
@@ -329,7 +330,7 @@ get_vh_session_number(Server) ->
     length(ejabberd_sm_backend:get_sessions(Server)).
 
 
--spec get_vh_session_list(jid:server()) -> [session()].
+-spec get_vh_session_list(jid:server()) -> [#session{}].
 get_vh_session_list(Server) ->
     ejabberd_sm_backend:get_sessions(Server).
 
@@ -340,7 +341,7 @@ get_node_sessions_number() ->
     Listeners = [Ref || {Ref, _, _, [mongoose_c2s_listener | _]} <- Children],
     lists:sum([maps:get(active_connections, ranch:info(Ref)) || Ref <- Listeners]).
 
--spec get_full_session_list() -> [session()].
+-spec get_full_session_list() -> [#session{}].
 get_full_session_list() ->
     ejabberd_sm_backend:get_sessions().
 
@@ -423,7 +424,7 @@ node_cleanup(Acc, #{node := Node}, _) ->
     Res = gen_server:call(?MODULE, {node_cleanup, Node}, Timeout),
     {ok, maps:put(?MODULE, Res, Acc)}.
 
--spec check_in_subscription(Acc, Args, Extra)-> {ok, Acc} | {stop, false} when
+-spec check_in_subscription(Acc, Args, Extra) -> {ok, Acc} | {stop, false} when
       Acc :: any(),
       Args :: #{to := jid:jid()},
       Extra :: map().
@@ -443,9 +444,9 @@ bounce_offline_message(Acc, #{from := From, to := To, packet := Packet}, _) ->
     HostType = mongoose_acc:host_type(Acc),
     mongoose_instrument:execute(sm_message_bounced, #{host_type => HostType},
                                 #{count => 1, from_jid => From, to_jid => To, element => Packet}),
-    E = mongoose_xmpp_errors:service_unavailable(<<"en">>, <<"Bounce offline message">>),
+    E = mongoose_xmpp_errors:service_unavailable(<<"Bounce offline message">>),
     {Acc1, Err} = jlib:make_error_reply(Acc, Packet, E),
-    Acc2 = ejabberd_router:route(To, From, Acc1, Err),
+    Acc2 = mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1)),
     {stop, Acc2}.
 
 -spec disconnect_removed_user(Acc, Args, Extra) -> {ok, Acc} when
@@ -619,17 +620,23 @@ do_route(Acc, From, To, El) ->
         <<>> ->
             do_route_no_resource(Name, From, To, Acc, El);
         _ ->
-            case get_session_pid(To) of
-                none ->
+            case get_session(To) of
+                offline ->
                     do_route_offline(Name, mongoose_acc:stanza_type(Acc),
                                      From, To, Acc, El);
-                Pid when is_pid(Pid) ->
+                #session{sid = {_, Pid}} = Session ->
                     ?LOG_DEBUG(#{what => sm_route_to_pid, session_pid => Pid,
                                  session_node => node(Pid), acc => Acc}),
                     mongoose_c2s:route(Pid, Acc),
-                    Acc
+                    notify_routed(Session, Acc, Name)
             end
     end.
+
+-spec notify_routed(session(), mongoose_acc:t(), binary()) -> mongoose_acc:t().
+notify_routed(Session, Acc, ~"message") ->
+    mongoose_hooks:message_routed(user_status([Session], Acc), Acc);
+notify_routed(_Session, Acc, _) ->
+    Acc.
 
 -spec do_route_no_resource_presence_prv(From, To, Acc, Packet, Type, Reason) -> boolean() when
       From :: jid:jid(),
@@ -727,9 +734,9 @@ do_route_offline(<<"iq">>, <<"error">>, _From, _To, Acc, _Packet) ->
 do_route_offline(<<"iq">>, <<"result">>, _From, _To, Acc, _Packet) ->
     Acc;
 do_route_offline(<<"iq">>, _, From, To, Acc, Packet) ->
-    E = mongoose_xmpp_errors:service_unavailable(<<"en">>, <<"Route offline">>),
+    E = mongoose_xmpp_errors:service_unavailable(<<"Route offline">>),
     {Acc1, Err} = jlib:make_error_reply(Acc, Packet, E),
-    ejabberd_router:route(To, From, Acc1, Err);
+    mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1));
 do_route_offline(_, _, _, _, Acc, _) ->
     ?LOG_DEBUG(#{what => sm_packet_dropped, acc => Acc}),
     Acc.
@@ -768,32 +775,37 @@ is_privacy_allow(_From, To, Acc, _Packet, PrivacyList) ->
       Acc :: mongoose_acc:t(),
       Packet :: exml:element().
 route_message(From, To, Acc, Packet) ->
-    LUser = To#jid.luser,
-    LServer = To#jid.lserver,
-    PrioPid = get_user_present_pids(LUser, LServer),
-    case catch lists:max(PrioPid) of
-        {Priority, _} when is_integer(Priority), Priority >= 0 ->
-            lists:foreach(
-              %% Route messages to all priority that equals the max, if
-              %% positive
-              fun({Prio, Pid}) when Prio == Priority ->
-                 %% we will lose message if PID is not alive
-                      mongoose_c2s:route(Pid, Acc);
-                 %% Ignore other priority:
-                 ({_Prio, _Pid}) ->
-                      ok
-              end,
-              PrioPid),
-              Acc;
-        _ ->
-            MessageType = mongoose_acc:stanza_type(Acc),
-            route_message_by_type(MessageType, From, To, Acc, Packet)
+    case sessions_to_route(get_user_present_sessions(To#jid.luser, To#jid.lserver)) of
+        [] ->
+            route_message_fallback(From, To, Acc, Packet);
+        Sessions ->
+            [mongoose_c2s:route(Pid, Acc) || #session{sid = {_, Pid}} <- Sessions],
+            mongoose_hooks:message_routed(user_status(Sessions, Acc), Acc)
     end.
+
+-spec sessions_to_route([session()]) -> [session()].
+sessions_to_route([]) -> [];
+sessions_to_route(Sessions) ->
+    case lists:max([Prio || #session{priority = Prio} <- Sessions]) of
+        MaxPrio when MaxPrio >= 0 ->
+            lists:filter(fun(#session{priority = Prio}) -> Prio =:= MaxPrio end, Sessions);
+        _ ->
+            []
+    end.
+
+route_message_fallback(From, To, Acc, Packet) ->
+    MessageType = mongoose_acc:stanza_type(Acc),
+    route_message_by_type(MessageType, From, To, Acc, Packet).
 
 route_message_by_type(<<"error">>, _From, _To, Acc, _Packet) ->
     Acc;
 route_message_by_type(<<"groupchat">>, From, To, Acc, Packet) ->
-    mongoose_hooks:offline_groupchat_message(Acc, From, To, Packet);
+    HostType = mongoose_acc:host_type(Acc),
+    Acc1 = case ejabberd_auth:does_user_exist(HostType, To, stored) of
+               true -> mongoose_hooks:message_routed(offline, Acc);
+               false -> Acc
+           end,
+    mongoose_hooks:offline_groupchat_message(Acc1, From, To, Packet);
 route_message_by_type(<<"headline">>, From, To, Acc, Packet) ->
     {stop, Acc1} = bounce_offline_message(Acc, #{from => From, to => To, packet => Packet}, #{}),
     Acc1;
@@ -801,26 +813,37 @@ route_message_by_type(_, From, To, Acc, Packet) ->
     HostType = mongoose_acc:host_type(Acc),
     case ejabberd_auth:does_user_exist(HostType, To, stored) of
         true ->
+            Acc1 = mongoose_hooks:message_routed(offline, Acc),
             case is_privacy_allow(From, To, Acc, Packet) of
                 true ->
-                    mongoose_hooks:offline_message(Acc, From, To, Packet);
+                    mongoose_hooks:offline_message(Acc1, From, To, Packet);
                 false ->
-                    mongoose_hooks:failed_to_store_message(Acc)
+                    mongoose_hooks:failed_to_store_message(Acc1)
             end;
         _ ->
-            E = mongoose_xmpp_errors:service_unavailable(<<"en">>, <<"User not found">>),
+            E = mongoose_xmpp_errors:service_unavailable(<<"User not found">>),
             {Acc1, Err} = jlib:make_error_reply(Acc, Packet, E),
-            ejabberd_router:route(To, From, Acc1, Err)
+            mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1))
     end.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
--spec clean_session_list([session()]) -> [session()].
+-spec user_status([session()], mongoose_acc:t()) -> user_status().
+user_status(Sessions, Acc) ->
+    case lists:filter(fun(#session{priority = Priority}) -> is_integer(Priority) end, Sessions) of
+        [] ->
+            offline;
+        Sessions1 ->
+            HostType = mongoose_acc:host_type(Acc),
+            {online, mongoose_hooks:get_user_status(HostType, Sessions1)}
+    end.
+
+-spec clean_session_list([#session{}]) -> [#session{}].
 clean_session_list(Ss) ->
     clean_session_list(lists:keysort(#session.usr, Ss), []).
 
 
--spec clean_session_list([session()], [session()]) -> [session()].
+-spec clean_session_list([#session{}], [#session{}]) -> [#session{}].
 clean_session_list([], Res) ->
     Res;
 clean_session_list([S], Res) ->
@@ -836,7 +859,6 @@ clean_session_list([S1, S2 | Rest], Res) ->
             clean_session_list([S2 | Rest], [S1 | Res])
     end.
 
-
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 -spec get_user_present_pids(LUser, LServer) -> [{priority(), pid()}] when
@@ -846,6 +868,11 @@ get_user_present_pids(LUser, LServer) ->
     Ss = ejabberd_sm_backend:get_sessions(LUser, LServer),
     [{S#session.priority, element(2, S#session.sid)} ||
      S <- clean_session_list(Ss), is_integer(S#session.priority)].
+
+-spec get_user_present_sessions(jid:luser(), jid:lserver()) -> [session()].
+get_user_present_sessions(LUser, LServer) ->
+    Ss = ejabberd_sm_backend:get_sessions(LUser, LServer),
+    [S || S <- clean_session_list(Ss), is_integer(S#session.priority)].
 
 -spec get_user_present_resources_and_pids(jid:jid()) -> [{Resource :: binary(), pid()}].
 get_user_present_resources_and_pids(#jid{luser = LUser, lserver = LServer}) ->
@@ -859,15 +886,6 @@ get_user_present_resources(#jid{luser = LUser, lserver = LServer}) ->
     Ss = ejabberd_sm_backend:get_sessions(LUser, LServer),
     [{S#session.priority, element(3, S#session.usr)} ||
         S <- clean_session_list(Ss), is_integer(S#session.priority)].
-
--spec is_offline(jid:jid()) -> boolean().
-is_offline(#jid{luser = LUser, lserver = LServer}) ->
-    case catch lists:max(get_user_present_pids(LUser, LServer)) of
-        {Priority, _} when is_integer(Priority), Priority >= 0 ->
-            false;
-        _ ->
-            true
-    end.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
@@ -965,13 +983,14 @@ process_iq(#iq{xmlns = XMLNS} = IQ, From, To, Acc, Packet) ->
         [{_, IQHandler}] ->
             gen_iq_component:handle(IQHandler, Acc, From, To, IQ);
         [] ->
-            E = mongoose_xmpp_errors:service_unavailable(<<"en">>, <<"Unknown xmlns=", XMLNS/binary, " for host=", Host/binary>>),
+            Msg = <<"Unknown xmlns=", XMLNS/binary, " for host=", Host/binary>>,
+            E = mongoose_xmpp_errors:service_unavailable(Msg),
             {Acc1, Err} = jlib:make_error_reply(Acc, Packet, E),
-            ejabberd_router:route(To, From, Acc1, Err)
+            mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1))
     end;
 process_iq(_, From, To, Acc, Packet) ->
     {Acc1, Err} = jlib:make_error_reply(Acc, Packet, mongoose_xmpp_errors:bad_request()),
-   ejabberd_router:route(To, From, Acc1, Err).
+    mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1)).
 
 -spec user_resources(UserStr :: string(), ServerStr :: string()) -> [binary()].
 user_resources(UserStr, ServerStr) ->
@@ -1003,11 +1022,11 @@ global_probes() ->
      {sm_node_sessions, #{},
       #{probe => #{module => ?MODULE}, metrics => #{count => gauge}}}].
 
--spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels()) ->
+-spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels(), mongoose_instrument:extra()) ->
     mongoose_instrument:measurements().
-probe(sm_total_sessions, #{}) ->
+probe(sm_total_sessions, #{}, _Extra) ->
     #{count => get_total_sessions_number()};
-probe(sm_unique_sessions, #{}) ->
+probe(sm_unique_sessions, #{}, _Extra) ->
     #{count => get_unique_sessions_number()};
-probe(sm_node_sessions, #{}) ->
+probe(sm_node_sessions, #{}, _Extra) ->
     #{count => get_node_sessions_number()}.

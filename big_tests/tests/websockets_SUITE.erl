@@ -34,6 +34,7 @@
 
 all() ->
     [metrics_test,
+     unavailable_presence_on_ws_disconnect,
      {group, ws_chat},
      {group, wss_chat}].
 
@@ -93,7 +94,7 @@ setup_listeners(Config) ->
 update_listener(Listener = #{handlers := Handlers}) ->
     Listener#{handlers := lists:map(fun update_handler/1, Handlers)}.
 
-update_handler(Handler = #{module := mod_websockets}) ->
+update_handler(Handler = #{module := mongoose_websocket_handler}) ->
     Handler#{max_stanza_size := ?MAX_STANZA_SIZE};
 update_handler(Handler) ->
     Handler.
@@ -120,6 +121,32 @@ metrics_test(Config) ->
 
         ok
         end).
+
+%% When a websocket client abruptly drops the connection, the associated c2s
+%% process must terminate.
+unavailable_presence_on_ws_disconnect(Config) ->
+    escalus:story(
+      Config, [{alice, 1}, {geralt, 1}],
+      fun(Alice, Geralt) ->
+              %% Geralt sends directed available presence to Alice
+              AliceJid = escalus_client:short_jid(Alice),
+              escalus:send(Geralt, escalus_stanza:presence_direct(AliceJid, <<"available">>)),
+              Received = escalus:wait_for_stanza(Alice),
+              escalus:assert(is_presence, Received),
+              escalus_assert:is_stanza_from(Geralt, Received),
+
+              %% Geralt's websocket connection dies abruptly
+              C2SRef = sm_helper:monitor_session(Geralt),
+              escalus_client:kill_connection(Config, Geralt),
+
+              %% the associated c2s process must terminate
+              ok = sm_helper:wait_for_process_termination(C2SRef),
+
+              %% and Alice must receive unavailable presence from Geralt
+              Received2 = escalus:wait_for_stanza(Alice, timer:seconds(5)),
+              escalus:assert(is_presence_with_type, [<<"unavailable">>], Received2),
+              escalus_assert:is_stanza_from(Geralt, Received2)
+      end).
 
 too_big_stanza_is_rejected(Config) ->
     escalus:story(
@@ -178,7 +205,7 @@ escape_attrs(Config) ->
     end).
 
 instrumentation_events() ->
-    instrument_helper:declared_events(mod_websockets, [])
+    instrument_helper:declared_events(mongoose_websocket_handler, [])
     ++ [{c2s_message_processed, #{host_type => host_type()}},
         {xmpp_element_out, #{host_type => host_type(), connection_type => c2s}},
         {xmpp_element_in, #{host_type => host_type(), connection_type => c2s}}].

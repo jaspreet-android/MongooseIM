@@ -7,7 +7,6 @@
 -define(NS_MUC_LIGHT_DESTROY, <<"urn:xmpp:muclight:0#destroy">>).
 
 -define(DEFAULT_EQUAL_OCCUPANTS, false).
--define(DEFAULT_LEGACY_MODE, false).
 -define(DEFAULT_ROOMS_PER_USER, infinity).
 -define(DEFAULT_BLOCKING, true).
 -define(DEFAULT_ALL_CAN_CONFIGURE, false).
@@ -16,6 +15,7 @@
 -define(DEFAULT_ROOMS_PER_PAGE, 10).
 -define(DEFAULT_ROOMS_IN_ROSTERS, false).
 -define(DEFAULT_ALLOW_MULTIPLE_OWNERS, false).
+-define(DEFAULT_PROMOTE_ON_LAST_OWNER_LEAVE, true).
 
 -type aff() :: owner | member | none.
 -type aff_user() :: {jid:simple_bare_jid(), aff()}.

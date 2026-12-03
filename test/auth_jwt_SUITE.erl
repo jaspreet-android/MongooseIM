@@ -28,6 +28,7 @@ generic_tests() ->
      check_password_fails_for_correct_token_but_wrong_username,
      authorize,
      does_user_exist,
+     remove_user_returns_ok,
      supported_sasl_mechanisms
     ].
 
@@ -60,11 +61,11 @@ init_per_group(public_key, Config) ->
     PrivkeyPath = filename:join([Root, "tools", "ssl", "mongooseim", "privkey.pem"]),
     PubkeyPath = filename:join([Root, "tools", "ssl", "mongooseim", "pubkey.pem"]),
     {ok, PrivKey} = file:read_file(PrivkeyPath),
-    set_auth_opts({file, PubkeyPath}, "RS256", bookingNumber),
+    set_auth_opts({file, PubkeyPath}, rs256, bookingNumber),
     ok = ejabberd_auth_jwt:start(?HOST_TYPE),
     [{priv_key, PrivKey} | Config];
 init_per_group(_, Config) ->
-    set_auth_opts({value, ?JWT_KEY}, "HS256", bookingNumber),
+    set_auth_opts({value, ?JWT_KEY}, hs256, bookingNumber),
     ok = ejabberd_auth_jwt:start(?HOST_TYPE),
     Config.
 
@@ -106,6 +107,9 @@ authorize(_C) ->
 
 does_user_exist(_Config) ->
     true = ejabberd_auth_jwt:does_user_exist(?HOST_TYPE, <<"madhatter">>, ?DOMAIN).
+
+remove_user_returns_ok(_Config) ->
+    ok = ejabberd_auth_jwt:remove_user(?HOST_TYPE, <<"alice">>, ?DOMAIN).
 
 supported_sasl_mechanisms(_C) ->
     Modules = [cyrsasl_plain, cyrsasl_digest, cyrsasl_external,

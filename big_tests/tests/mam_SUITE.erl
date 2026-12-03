@@ -50,6 +50,7 @@
          maybe_wait_for_archive/1,
          stanza_archive_request/2,
          stanza_text_search_archive_request/3,
+         stanza_text_search_archive_request/4,
          stanza_include_groupchat_request/3,
          stanza_fetch_by_id_request/3,
          stanza_fetch_by_id_request/4,
@@ -448,7 +449,8 @@ muc_light_cases() ->
      muc_light_chat_markers_are_not_archived_if_disabled,
      muc_light_failed_to_decode_message_in_database,
      muc_light_sql_query_failed,
-     muc_light_async_pools_batch_flush
+     muc_light_async_pools_batch_flush,
+     async_pool_queue_lengths_are_updated
     ].
 
 muc_rsm_cases() ->
@@ -525,7 +527,8 @@ impl_specific() ->
     [check_user_exist,
      pm_failed_to_decode_message_in_database,
      pm_sql_query_failed,
-     async_pools_batch_flush].
+     async_pools_batch_flush,
+     async_pool_queue_lengths_are_updated].
 
 stream_management_cases() ->
     [reconnect_ack,
@@ -537,16 +540,19 @@ suite() ->
 
 init_per_suite(Config) ->
     PoolIds = [pm_mam, muc_mam],
-    AsyncPoolsEvents = [{async_pool_flush, #{host_type => host_type(), pool_id => PoolId}}
+    HostType = host_type(),
+    Config1 = mongoose_helper:backup_and_set_config_option(Config, [instrumentation, probe_interval], 1),
+    AsyncPoolsEvents = [instrument_helper:declared_events([mongoose_async_pools], [HostType, PoolId])
                         || PoolId <- PoolIds],
     instrument_helper:start(
-        instrument_helper:declared_events(instrumented_modules()) ++ AsyncPoolsEvents),
+        instrument_helper:declared_events(instrumented_modules())
+          ++ lists:append(AsyncPoolsEvents)),
     muc_helper:load_muc(),
     mongoose_helper:inject_module(mim(), ?MODULE, reload),
     mam_helper:prepare_for_suite(
       increase_limits(
         delete_users([{escalus_user_db, {module, escalus_ejabberd}}
-                  | escalus:init_per_suite(Config)]))).
+                  | escalus:init_per_suite(Config1)]))).
 
 instrumented_modules() ->
     case mongoose_helper:is_rdbms_enabled(host_type()) of
@@ -624,6 +630,12 @@ init_per_group(configurable_archiveid, Config) ->
 
 init_per_group(G, Config) when G =:= drop_msg;
                                G =:= muc_drop_msg ->
+    %% setup_meck/2 makes the archiving backend fail for every message. The
+    %% synchronous backends log the failure and re-raise, so gen_hook logs it a
+    %% second time.
+    cth_error_report:expect({what, archive_message_failed}),
+    cth_error_report:expect({what, archive_muc_single_message_failed}),
+    cth_error_report:expect({what, hook_failed}),
     setup_meck(G, ?config(configuration, Config)),
     Config;
 
@@ -780,7 +792,7 @@ mam_opts_for_conf(rdbms) ->
       cache_users => false};
 mam_opts_for_conf(rdbms_async_pool) ->
     #{user_prefs_store => rdbms,
-      async_writer => #{flush_interval => 1},
+      async_writer => #{flush_interval => 1, pool_size => 4},
       cache_users => false};
 mam_opts_for_conf(rdbms_mnesia) ->
     #{user_prefs_store => mnesia,
@@ -791,7 +803,7 @@ mam_opts_for_conf(rdbms_cache) ->
       async_writer => #{enabled => false}};
 mam_opts_for_conf(rdbms_async_cache) ->
     #{user_prefs_store => rdbms,
-      async_writer => #{flush_interval => 1}};
+      async_writer => #{flush_interval => 1, pool_size => 4}};
 mam_opts_for_conf(rdbms_mnesia_cache) ->
     #{user_prefs_store => mnesia,
       async_writer => #{enabled => false}}.
@@ -832,14 +844,27 @@ end_state(_, _, Config) ->
 init_per_testcase(CaseName, Config) ->
     case maybe_skip(CaseName, Config) of
         ok ->
-            maybe_setup_meck(CaseName),
-            dynamic_modules:ensure_modules(host_type(), required_modules(CaseName, Config)),
-            lists:foldl(fun(StepF, ConfigIn) -> StepF(CaseName, ConfigIn) end, Config, init_steps());
+            Config1 = maybe_setup(CaseName, Config),
+            dynamic_modules:ensure_modules(host_type(), required_modules(CaseName, Config1)),
+            lists:foldl(fun(StepF, ConfigIn) -> StepF(CaseName, ConfigIn) end, Config1, init_steps());
         {skip, Msg} ->
             {skip, Msg}
     end.
 
-maybe_setup_meck(muc_light_sql_query_failed) ->
+maybe_setup(server_returns_item_not_found_for_after_filter_with_invalid_id, Config) ->
+    case ?config(muc_rsm, Config) of
+        true -> cth_error_report:expect({what, mam_muc_error});
+        _ -> cth_error_report:expect({what, mam_error})
+    end,
+    Config;
+maybe_setup(querying_with_invalid_mam_id_in_after, Config) ->
+    cth_error_report:expect({what, mam_error}),
+    Config;
+maybe_setup(text_search_query_fails_if_disabled, Config) ->
+    cth_error_report:expect({what, mam_error}),
+    Config;
+maybe_setup(muc_light_sql_query_failed, Config) ->
+    cth_error_report:expect({what, mam_muc_error}),
     ok = rpc(mim(), meck, new, [mongoose_rdbms, [no_link, passthrough]]),
     ok = rpc(mim(), meck, expect,
              [mongoose_rdbms, execute_successfully,
@@ -847,8 +872,10 @@ maybe_setup_meck(muc_light_sql_query_failed) ->
                       error(#{what => simulated_error});
                   (HostType, Name, Parameters) ->
                       meck:passthrough([HostType, Name, Parameters])
-              end]);
-maybe_setup_meck(pm_sql_query_failed) ->
+              end]),
+    Config;
+maybe_setup(pm_sql_query_failed, Config) ->
+    cth_error_report:expect({what, mam_error}),
     ok = rpc(mim(), meck, new, [mongoose_rdbms, [no_link, passthrough]]),
     ok = rpc(mim(), meck, expect,
              [mongoose_rdbms, execute_successfully,
@@ -856,9 +883,24 @@ maybe_setup_meck(pm_sql_query_failed) ->
                       error(#{what => simulated_error});
                   (HostType, Name, Parameters) ->
                       meck:passthrough([HostType, Name, Parameters])
-              end]);
-maybe_setup_meck(_) ->
-    ok.
+              end]),
+    Config;
+maybe_setup(async_pool_queue_lengths_are_updated, Config) ->
+    Group = proplists:get_value(basic_group, Config),
+    PoolId = case Group of
+                 muc_light -> muc_mam;
+                 impl_specific -> pm_mam
+             end,
+    PoolName = rpc(mim(), mongoose_async_pools, pool_name, [host_type(), PoolId]),
+    Workers = rpc(mim(), wpool, get_workers, [PoolName]),
+    [{pool_id, PoolId}, {workers, Workers} | Config];
+maybe_setup(CaseName, Config)
+  when CaseName =:= pm_failed_to_decode_message_in_database;
+       CaseName =:= muc_light_failed_to_decode_message_in_database ->
+    cth_error_report:expect({what, mam_failed_to_decode_message}),
+    Config;
+maybe_setup(_CaseName, Config) ->
+    Config.
 
 init_steps() ->
     [fun init_users/2, fun init_archive/2, fun start_room/2,
@@ -897,7 +939,8 @@ maybe_skip(C, Config) when C =:= easy_text_search_request;
     skip_if(lists:member(Configuration, [cassandra, cassandra_eterm]),
             "full text search is not implemented for cassandra backend");
 maybe_skip(C, Config) when C =:= muc_light_async_pools_batch_flush;
-                           C =:= async_pools_batch_flush ->
+                           C =:= async_pools_batch_flush;
+                           C =:= async_pool_queue_lengths_are_updated ->
     skip_if(?config(configuration, Config) =/= rdbms_async_pool,
             "only for async pool");
 maybe_skip(C, Config) when C =:= easy_archive_request_old_xmlel_format ->
@@ -985,6 +1028,10 @@ end_per_testcase(CaseName, Config) when CaseName =:= pm_sql_query_failed;
                                         CaseName =:= muc_light_sql_query_failed ->
     teardown_meck(),
     escalus:end_per_testcase(CaseName, Config);
+end_per_testcase(CaseName = async_pool_queue_lengths_are_updated, Config) ->
+    Workers = proplists:get_value(workers, Config),
+    [rpc(mim(), sys, resume, [rpc(mim(), erlang, whereis, [W])]) || W <- Workers],
+    escalus:end_per_testcase(CaseName, Config);
 end_per_testcase(CaseName = muc_validate_mam_id, Config) ->
     unmock_mongoose_mam_id(mim()),
     escalus:end_per_testcase(CaseName, Config);
@@ -1017,7 +1064,8 @@ required_modules(CaseName, Config) when CaseName =:= muc_light_service_discovery
     NewOpts = Opts#{pm := PM#{archive_groupchats => true}},
     [{mod_mam, NewOpts}];
 required_modules(CaseName, Config) when CaseName =:= async_pools_batch_flush;
-                                        CaseName =:= muc_light_async_pools_batch_flush ->
+                                        CaseName =:= muc_light_async_pools_batch_flush;
+                                        CaseName =:= async_pool_queue_lengths_are_updated ->
     Opts = #{async_writer := Async} = ?config(mam_meta_opts, Config),
     NewOpts = Opts#{async_writer := Async#{batch_size => 3, flush_interval => 5000}},
     [{mod_mam, NewOpts}];
@@ -1406,7 +1454,7 @@ text_search_is_available(Config) ->
         escalus:assert(is_iq_with_ns, [Namespace], Res),
         QueryEl = exml_query:subelement(Res, <<"query">>),
         XEl = exml_query:subelement(QueryEl, <<"x">>),
-        escalus:assert(has_field_with_type, [<<"{https://erlang-solutions.com/}full-text-search">>,
+        escalus:assert(has_field_with_type, [<<"{urn:xmpp:fulltext:0}fulltext">>,
                                              <<"text-single">>], XEl),
         ok
         end,
@@ -1423,7 +1471,7 @@ easy_text_search_request(Config) ->
         maybe_wait_for_archive(Config), %% yz lag
 
         %% 'Cat' query
-        escalus:send(Alice, stanza_text_search_archive_request(P, <<"q1">>, <<"cat">>)),
+        escalus:send(Alice, stanza_text_search_archive_request(P, <<"q1">>, <<"cat">>, compat)),
         Res1 = wait_archive_respond(Alice),
         assert_respond_size(2, Res1),
         assert_respond_query_id(P, <<"q1">>, parse_result_iq(Res1)),
@@ -2153,6 +2201,22 @@ async_pools_batch_flush(Config) ->
         end),
     assert_async_batch_flush_event(TS, 2, pm_mam).
 
+async_pool_queue_lengths_are_updated(Config) ->
+    PoolId = proplists:get_value(pool_id, Config),
+    Workers = proplists:get_value(workers, Config),
+
+    HostType = host_type(),
+    Event = async_pool_queue_lengths,
+    Labels = #{pool_id => PoolId, host_type => HostType},
+
+    #{total := Total} = rpc(mim(), mongoose_async_pools, probe, [Event, Labels, #{}]),
+
+    [rpc(mim(), sys, suspend, [rpc(mim(), erlang, whereis, [W])]) || W <- Workers],
+    rpc(mim(), mongoose_async_pools, put_task, [HostType, PoolId, {}]),
+
+    F = fun(#{total := NewTotal}) -> NewTotal > Total end,
+    instrument_helper:wait_and_assert_new(Event, Labels, F).
+
 retrieve_form_fields(ConfigIn) ->
     escalus_fresh:story(ConfigIn, [{alice, 1}], fun(Alice) ->
         P = ?config(props, ConfigIn),
@@ -2497,11 +2561,11 @@ muc_archive_request(Config) ->
             parse_forwarded_message(ArcMsg),
         %% XEP: the 'to' of the forwarded stanza MUST be empty
         %% However, Smack crashes if it is present, so it is removed
-        ?assert_equal_extra(undefined, MsgTo, message_to),
+        ?assert_equal_extra(undefined, MsgTo, "message_to"),
 
         %% XEP: the 'from' MUST be the occupant JID of the sender of the archived message
         ?assert_equal_extra(escalus_utils:jid_to_lower(room_address(Room, nick(Alice))),
-                            escalus_utils:jid_to_lower(MsgFrom), message_from),
+                            escalus_utils:jid_to_lower(MsgFrom), "message_from"),
 
         ?assert_equal(Text, ArcMsgBody),
         ?assert_equal(ArcId, Id),

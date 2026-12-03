@@ -1,3 +1,5 @@
+# mod_mam
+
 ## Module Description
 
 This module implements [XEP-0313: Message Archive Management](https://xmpp.org/extensions/xep-0313.html).
@@ -5,7 +7,7 @@ It enables a service to store all user messages for one-to-one chats as well as 
 It uses [XEP-0059: Result Set Management](http://xmpp.org/extensions/xep-0059.html) for paging.
 It is a highly customizable module, that requires some skill and knowledge to operate properly and efficiently.
 
-MongooseIM is compatible with MAM 0.4-1.1.0.
+MongooseIM is compatible with MAM 0.4-1.1.3.
 
 Configure MAM with different storage backends:
 
@@ -75,7 +77,9 @@ Database backend to use.
 * **Default:** `false`
 * **Example:** `no_stanzaid_element = true`
 
-Do not add a `<stanza-id/>` element from MAM v1.1.0.
+Do not add a `<stanza-id/>` element from MAM v1.1.3.
+
+_This setting may be overridden by `mod_stanzaid`._
 
 ### `modules.mod_mam.is_archivable_message`
 * **Syntax:** non-empty string
@@ -154,6 +158,8 @@ When enabled, MAM will store groupchat messages in recipients' individual archiv
 * **Example:** `modules.mod_mam.pm.same_mam_id_for_peers = true`
 
 When enabled, MAM will set the same MAM ID for both sender and recipient. This can be useful in combination with [retraction on the stanza-id](#retraction-on-the-stanza-id). Note that this might not work with clients across federation, as the recipient might not implement the same retraction, nor the same IDs.
+
+_This setting may be overridden by `mod_stanzaid`._
 
 ### Enable MUC message archive
 

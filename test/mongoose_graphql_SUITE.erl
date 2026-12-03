@@ -31,6 +31,10 @@ all() ->
      can_load_split_schema,
      unexpected_internal_error,
      admin_and_user_load_global_types,
+     admin_schema_has_server_host_types,
+     safe_int_scalar_accepts_the_safe_integer_range,
+     cluster_node_name_scalar_accepts_only_cluster_nodes,
+     {group, operations},
      {group, unprotected_graphql},
      {group, protected_graphql},
      {group, error_handling},
@@ -38,21 +42,36 @@ all() ->
      {group, permissions},
      {group, domain_permissions},
      {group, use_directive},
+     {group, enum_output},
      {group, user_listener},
      {group, admin_listener},
      {group, domain_admin_listener}].
 
 groups() ->
-    [{protected_graphql, [parallel], protected_graphql()},
+    [{operations, [parallel], operations()},
+     {protected_graphql, [parallel], protected_graphql()},
      {unprotected_graphql, [parallel], unprotected_graphql()},
      {error_handling, [parallel], error_handling()},
      {error_formatting, [parallel], error_formatting()},
      {permissions, [parallel], permissions()},
      {domain_permissions, [parallel], domain_permissions()},
      {use_directive, [parallel], use_directive()},
+     {enum_output, [parallel], [contact_enums_cover_roster_values]},
      {admin_listener, [parallel], admin_listener()},
      {domain_admin_listener, [parallel], domain_admin_listener()},
      {user_listener, [parallel], user_listener()}].
+
+operations() ->
+    [single_operation,
+     single_operation_with_invalid_op_name,
+     named_single_operation,
+     named_single_operation_with_op_name,
+     named_single_operation_with_invalid_op_name,
+     multiple_operations,
+     multiple_operations_with_invalid_op_name,
+     multiple_named_operations,
+     multiple_named_operations_with_op_name,
+     multiple_named_operations_with_invalid_op_name].
 
 protected_graphql() ->
     [auth_can_execute_protected_query,
@@ -125,7 +144,15 @@ use_directive() ->
      use_dir_auth_admin_module_service_and_db_not_loaded,
      use_dir_auth_user_module_service_and_db_not_loaded,
      use_dir_auth_admin_db_not_loaded,
-     use_dir_auth_user_db_not_loaded
+     use_dir_auth_user_db_not_loaded,
+     use_dir_multiple_args_module_loaded,
+     use_dir_multiple_args_module_partially_not_loaded,
+     use_dir_multiple_args_module_not_loaded,
+     use_dir_arg_list_module_loaded,
+     use_dir_arg_list_module_partially_not_loaded,
+     use_dir_arg_list_module_not_loaded,
+     use_dir_object_handler_loaded,
+     use_dir_handler_not_loaded
     ].
 
 user_listener() ->
@@ -161,7 +188,7 @@ common_tests() ->
 
 init_per_suite(Config) ->
     %% Register atoms for `binary_to_existing_atom`
-    [mod_x, mod_z, service_x, service_d, db_x],
+    [mod_x, mod_z, service_x, service_d, db_x, handler_x],
     application:ensure_all_started(cowboy),
     application:ensure_all_started(jid),
     Config.
@@ -172,8 +199,8 @@ end_per_suite(_Config) ->
 init_per_group(user_listener, Config) ->
     Config1 = meck_module_and_service_checking(Config),
     Config2 = meck_domain_api(Config1),
-    meck:new(mongoose_api_common, [no_link]),
-    meck:expect(mongoose_api_common, check_password,
+    meck:new(mongoose_graphql_handler, [no_link, passthrough]),
+    meck:expect(mongoose_graphql_handler, do_check_password,
                 fun
                     (#jid{luser = <<"alice">>}, <<"makota">>) -> {true, {}};
                     (_, _) -> false
@@ -210,9 +237,11 @@ init_per_group(domain_permissions, Config) ->
     Domains = [{<<"subdomain.test-domain.com">>, <<"test-domain.com">>},
                {<<"subdomain.test-domain2.com">>, <<"test-domain2.com">>}],
     [{domains, Domains} | Config];
-init_per_group(use_directive, Config) ->
+init_per_group(Group, Config) when Group == operations;
+                                   Group == use_directive ->
     Config1 = meck_domain_api(Config),
-    mongoose_config:set_opts(#{internal_databases => #{db_a => #{}}}),
+    mongoose_config:set_opts(#{internal_databases => #{db_a => #{}},
+                               instrumentation => #{handler_a => #{}}}),
     meck_module_and_service_checking(Config1);
 init_per_group(_G, Config) ->
     Config.
@@ -232,7 +261,8 @@ end_per_group(domain_admin_listener, Config) ->
     Config;
 end_per_group(domain_permissions, _Config) ->
     meck:unload(mongoose_domain_api);
-end_per_group(use_directive, Config) ->
+end_per_group(Group, Config) when Group == operations;
+                                  Group == use_directive ->
     unmeck_domain_api(Config),
     unmeck_module_and_service_checking(Config),
     mongoose_config:erase_opts();
@@ -282,7 +312,17 @@ init_per_testcase(C, Config) when C =:= check_object_permissions;
     {ok, _} = mongoose_graphql:create_endpoint(C, Mapping, [Pattern]),
     Ep = mongoose_graphql:get_endpoint(C),
     [{endpoint, Ep} | Config];
-init_per_testcase(C, Config) when C =:= use_dir_module_not_loaded;
+init_per_testcase(C, Config) when C =:= single_operation;
+                                  C =:= single_operation_with_invalid_op_name;
+                                  C =:= named_single_operation;
+                                  C =:= named_single_operation_with_op_name;
+                                  C =:= named_single_operation_with_invalid_op_name;
+                                  C =:= multiple_operations;
+                                  C =:= multiple_operations_with_invalid_op_name;
+                                  C =:= multiple_named_operations;
+                                  C =:= multiple_named_operations_with_op_name;
+                                  C =:= multiple_named_operations_with_invalid_op_name;
+                                  C =:= use_dir_module_not_loaded;
                                   C =:= use_dir_all_modules_loaded;
                                   C =:= use_dir_module_and_service_not_loaded;
                                   C =:= use_dir_module_service_and_db_loaded;
@@ -298,7 +338,15 @@ init_per_testcase(C, Config) when C =:= use_dir_module_not_loaded;
                                   C =:= use_dir_auth_user_module_service_and_db_not_loaded;
                                   C =:= use_dir_auth_admin_module_service_and_db_not_loaded;
                                   C =:= use_dir_auth_admin_db_not_loaded;
-                                  C =:= use_dir_auth_user_db_not_loaded ->
+                                  C =:= use_dir_auth_user_db_not_loaded;
+                                  C =:= use_dir_multiple_args_module_loaded;
+                                  C =:= use_dir_multiple_args_module_partially_not_loaded;
+                                  C =:= use_dir_multiple_args_module_not_loaded;
+                                  C =:= use_dir_arg_list_module_loaded;
+                                  C =:= use_dir_arg_list_module_partially_not_loaded;
+                                  C =:= use_dir_arg_list_module_not_loaded;
+                                  C =:= use_dir_object_handler_loaded;
+                                  C =:= use_dir_handler_not_loaded ->
     {Mapping, Pattern} = example_directives_schema_data(Config),
     {ok, _} = mongoose_graphql:create_endpoint(C, Mapping, [Pattern]),
     Ep = mongoose_graphql:get_endpoint(C),
@@ -350,6 +398,155 @@ admin_and_user_load_global_types(_Config) ->
     ?assertMatch(#scalar_type{id = <<"JID">>}, graphql_schema:get(UserEp, <<"JID">>)),
     ?assertMatch(#directive_type{id = <<"protected">>},
                  graphql_schema:get(UserEp, <<"protected">>)).
+
+safe_int_scalar_accepts_the_safe_integer_range(_Config) ->
+    mongoose_graphql:init(),
+    AdminEp = mongoose_graphql:get_endpoint(admin),
+    ?assertMatch(#scalar_type{id = ~"SafeInt", resolve_module = mongoose_graphql_scalar},
+                 graphql_schema:get(AdminEp, ~"SafeInt")),
+    Max = (1 bsl 53) - 1,
+    [begin
+         ?assertEqual({ok, V}, mongoose_graphql_scalar:input(~"SafeInt", V)),
+         ?assertEqual({ok, V}, mongoose_graphql_scalar:output(~"SafeInt", V))
+     end || V <- [0, -1, 1 bsl 31, Max, -Max]],
+    [begin
+         ?assertMatch({error, _}, mongoose_graphql_scalar:input(~"SafeInt", V)),
+         ?assertMatch({error, _}, mongoose_graphql_scalar:output(~"SafeInt", V))
+     end || V <- [Max + 1, -Max - 1, ~"1"]].
+
+cluster_node_name_scalar_accepts_only_cluster_nodes(_Config) ->
+    mongoose_graphql:init(),
+    AdminEp = mongoose_graphql:get_endpoint(admin),
+    ?assertMatch(#scalar_type{id = ~"ClusterNodeName", resolve_module = mongoose_graphql_scalar},
+                 graphql_schema:get(AdminEp, ~"ClusterNodeName")),
+    Node = node(),
+    ?assertEqual({ok, Node}, mongoose_graphql_scalar:input(~"ClusterNodeName", atom_to_binary(Node))),
+    ?assertEqual({ok, Node}, mongoose_graphql_scalar:input(~"ClusterNodeName", ~"self")),
+    %% Well-formed, but not a cluster node - rejected without creating an atom
+    Unknown = ~"zzz_never_registered_node_8e1b6a@nohost",
+    [?assertEqual({error, unknown_node}, mongoose_graphql_scalar:input(~"ClusterNodeName", V))
+     || V <- [Unknown, ~"not_a_node_name"]],
+    ?assertEqual({error, empty_node_name}, mongoose_graphql_scalar:input(~"ClusterNodeName", <<>>)),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)).
+
+admin_schema_has_server_host_types(_Config) ->
+    mongoose_graphql:init(),
+    AdminEp = mongoose_graphql:get_endpoint(admin),
+    ?assertMatch(#object_type{id = <<"ServerAdminQuery">>},
+                 graphql_schema:get(AdminEp, <<"ServerAdminQuery">>)),
+    ?assertMatch(#object_type{id = <<"HostTypeInfo">>},
+                 graphql_schema:get(AdminEp, <<"HostTypeInfo">>)),
+    #object_type{fields = ServerFields} = graphql_schema:get(AdminEp, <<"ServerAdminQuery">>),
+    ?assertMatch(#schema_field{ty = {non_null, {list, {non_null, <<"HostTypeInfo">>}}}},
+                 maps:get(<<"hostTypes">>, ServerFields)),
+    ?assertMatch(#schema_field{ty = {non_null, <<"GlobalInfo">>}},
+                 maps:get(<<"globalInfo">>, ServerFields)),
+    #object_type{fields = HostTypeFields} = graphql_schema:get(AdminEp, <<"HostTypeInfo">>),
+    ?assertMatch(#schema_field{ty = {non_null, <<"String">>}}, maps:get(<<"name">>, HostTypeFields)),
+    ?assertMatch(#schema_field{ty = {non_null, {list, {non_null, <<"ModuleInfo">>}}}},
+                 maps:get(<<"modules">>, HostTypeFields)),
+    ?assertMatch(#schema_field{ty = {non_null, {list, {non_null, <<"String">>}}}},
+                 maps:get(<<"authMethods">>, HostTypeFields)).
+
+%% Operations
+
+single_operation(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(undefined, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({ok, #{data => #{<<"catA">> => #{<<"command">> => <<"command">>}}}}, Res),
+    ErrorRes = mongoose_graphql:execute(Ep, Req#{vars => #{<<"domain">> => <<"test-domain.com">>}}),
+    ?assertEqual({ok, #{
+        data => #{<<"catA">> => #{<<"command">> => null}},
+        errors => [make_dep_error(#{not_loaded_modules => [<<"mod_b">>]}, [<<"catA">>, <<"command">>])]
+    }}, ErrorRes).
+
+single_operation_with_invalid_op_name(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query ($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(<<"Invalid">>, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({error, make_error([], type_check, {operation_not_found, <<"Invalid">>})}, Res).
+
+named_single_operation(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query A($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(undefined, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({ok, #{data => #{<<"catA">> => #{<<"command">> => <<"command">>}}}}, Res),
+    ErrorRes = mongoose_graphql:execute(Ep, Req#{vars => #{<<"domain">> => <<"test-domain.com">>}}),
+    ?assertEqual({ok, #{
+        data => #{<<"catA">> => #{<<"command">> => null}},
+        errors => [make_dep_error(#{not_loaded_modules => [<<"mod_b">>]}, [<<"catA">>, <<"command">>])]
+    }}, ErrorRes).
+
+named_single_operation_with_op_name(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query A($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(<<"A">>, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({ok, #{data => #{<<"catA">> => #{<<"command">> => <<"command">>}}}}, Res),
+    ErrorRes = mongoose_graphql:execute(Ep, Req#{vars => #{<<"domain">> => <<"test-domain.com">>}}),
+    ?assertEqual({ok, #{
+        data => #{<<"catA">> => #{<<"command">> => null}},
+        errors => [make_dep_error(#{not_loaded_modules => [<<"mod_b">>]}, [<<"catA">>, <<"command">>])]
+    }}, ErrorRes).
+
+named_single_operation_with_invalid_op_name(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query A($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(<<"Invalid">>, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({error, make_error([], type_check, {operation_not_found, <<"Invalid">>})}, Res).
+
+multiple_operations(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query($domain: String!) { catA { command(domain: $domain) } } "
+            "query($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(undefined, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({error, make_error([], validate, {not_unique, <<"ROOT">>})}, Res).
+
+multiple_operations_with_invalid_op_name(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query($domain: String!) { catA { command(domain: $domain) } } "
+            "query($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(<<"Invalid">>, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({error, make_error([], validate, {not_unique, <<"ROOT">>})}, Res).
+
+multiple_named_operations(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query A($domain: String!) { catA { command(domain: $domain) } } "
+            "query B($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(undefined, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({ok, #{errors => [#{extensions => #{code => more_than_one_operation},
+                                     message => <<"Error in execution: more_than_one_operation">>,
+                                     path => []}]}},
+                 Res).
+
+multiple_named_operations_with_op_name(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query A($domain: String!) { catA { command(domain: $domain) } } "
+            "query B($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(<<"A">>, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({ok, #{data => #{<<"catA">> => #{<<"command">> => <<"command">>}}}}, Res),
+    ErrorRes = mongoose_graphql:execute(Ep, Req#{vars => #{<<"domain">> => <<"test-domain.com">>}}),
+    ?assertEqual({ok, #{
+        data => #{<<"catA">> => #{<<"command">> => null}},
+        errors => [make_dep_error(#{not_loaded_modules => [<<"mod_b">>]}, [<<"catA">>, <<"command">>])]
+    }}, ErrorRes).
+
+multiple_named_operations_with_invalid_op_name(Config) ->
+    Ep = ?config(endpoint, Config),
+    Doc = <<"query A($domain: String!) { catA { command(domain: $domain) } } "
+            "query B($domain: String!) { catA { command(domain: $domain) } }">>,
+    Req = request(<<"Invalid">>, Doc, true, #{<<"domain">> => <<"localhost">>}),
+    Res = mongoose_graphql:execute(Ep, Req),
+    ?assertEqual({error, make_error([], type_check, {operation_not_found, <<"Invalid">>})}, Res).
 
 %% Protected graphql
 
@@ -858,13 +1055,7 @@ use_dir_module_not_loaded(Config) ->
     Ctx = #{},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_modules := [<<"mod_b">>]
-         },
-      message := <<"Some of the required modules are not loaded">>,
-      path := [<<"catA">>, <<"command">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{not_loaded_modules => [<<"mod_b">>]}, [<<"catA">>, <<"command">>]), Error).
 
 use_dir_all_modules_and_services_loaded(Config) ->
     Doc = <<"{catA { command2(domain: \"localhost\")} }">>,
@@ -878,14 +1069,10 @@ use_dir_module_and_service_not_loaded(Config) ->
     Ctx = #{},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_modules := [<<"mod_z">>],
-          not_loaded_services := [<<"service_d">>]
-         },
-      message := <<"Some of the required modules and services are not loaded">>,
-      path := [<<"catA">>, <<"command3">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{
+        not_loaded_modules => [<<"mod_z">>],
+        not_loaded_services => [<<"service_d">>]
+    }, [<<"catA">>, <<"command3">>]), Error).
 
 use_dir_module_service_and_db_loaded(Config) ->
     Doc = <<"{catA { command4(domain: \"localhost\")} }">>,
@@ -899,28 +1086,31 @@ use_dir_db_not_loaded(Config) ->
     Ctx = #{},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_internal_databases := [<<"db_x">>]},
-      message :=
-        <<"Some of the required internal databases are not loaded">>,
-      path := [<<"catA">>, <<"command5">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{not_loaded_internal_databases => [<<"db_x">>]}, [<<"catA">>, <<"command5">>]), Error).
+
+use_dir_object_handler_loaded(Config) ->
+    Doc = <<"{catF { command } }">>,
+    {Ast, Ctx2} = check_directives(Config, #{}, Doc),
+    Res = execute_ast(Config, Ctx2, Ast),
+    ?assertEqual(#{data => #{<<"catF">> => #{<<"command">> => <<"command">>}}}, Res).
+
+use_dir_handler_not_loaded(Config) ->
+    Doc = <<"{catF { command2 } }">>,
+    {Ast, Ctx2} = check_directives(Config, #{}, Doc),
+    #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
+    ?assertEqual(make_dep_error(#{not_loaded_instrumentation_handlers => [<<"handler_x">>]},
+                                [<<"catF">>, <<"command2">>]), Error).
 
 use_dir_module_service_and_db_not_loaded(Config) ->
     Doc = <<"{catA { command6(domain: \"localhost\")} }">>,
     Ctx = #{},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_modules := [<<"mod_x">>],
-          not_loaded_services := [<<"service_x">>],
-          not_loaded_internal_databases := [<<"db_x">>]},
-      message :=
-        <<"Some of the required modules and services and internal databases are not loaded">>,
-      path := [<<"catA">>, <<"command6">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{
+        not_loaded_modules => [<<"mod_x">>],
+        not_loaded_services => [<<"service_x">>],
+        not_loaded_internal_databases => [<<"db_x">>]
+    }, [<<"catA">>, <<"command6">>]), Error).
 
 use_dir_object_all_modules_services_and_dbs_loaded(Config) ->
     Doc = <<"{ catC { command(domain: \"localhost\") } }">>,
@@ -934,43 +1124,31 @@ use_dir_object_module_and_db_not_loaded(Config) ->
     Ctx = #{},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_modules := [<<"mod_x">>],
-          not_loaded_internal_databases := [<<"db_x">>]},
-      message :=
-        <<"Some of the required modules and internal databases are not loaded">>,
-      path := [<<"catD">>, <<"command">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{
+        not_loaded_modules => [<<"mod_x">>],
+        not_loaded_internal_databases => [<<"db_x">>]
+    }, [<<"catD">>, <<"command">>]), Error).
 
 use_dir_object_service_and_db_not_loaded(Config) ->
     Doc = <<"{ catD { command3 } }">>,
     Ctx = #{user => jid:make_bare(<<"user">>, <<"localhost">>)},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_services := [<<"service_x">>],
-          not_loaded_internal_databases := [<<"db_x">>]},
-      message := <<"Some of the required services and internal databases are not loaded">>,
-      path := [<<"catD">>, <<"command3">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{
+        not_loaded_services => [<<"service_x">>],
+        not_loaded_internal_databases => [<<"db_x">>]
+    }, [<<"catD">>, <<"command3">>]), Error).
 
 use_dir_object_module_service_and_db_loaded(Config) ->
     Doc = <<"{ catB { command(domain: \"localhost\") } }">>,
     Ctx = #{},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_modules := [<<"mod_x">>],
-          not_loaded_services := [<<"service_x">>],
-          not_loaded_internal_databases := [<<"db_x">>]
-         },
-      message :=
-        <<"Some of the required modules and services and internal databases are not loaded">>,
-      path := [<<"catB">>, <<"command">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{
+        not_loaded_modules => [<<"mod_x">>],
+        not_loaded_services => [<<"service_x">>],
+        not_loaded_internal_databases => [<<"db_x">>]
+    }, [<<"catB">>, <<"command">>]), Error).
 
 use_dir_auth_all_modules_services_and_dbs_loaded(UserRole, Config) ->
     Doc = <<"{ catC { command2 } }">>,
@@ -990,16 +1168,11 @@ use_dir_auth_module_service_and_db_not_loaded(UserRole, Config) ->
     Ctx = #{user => jid:make_bare(UserRole, <<"localhost">>)},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_modules := [<<"mod_x">>],
-          not_loaded_services := [<<"service_x">>],
-          not_loaded_internal_databases := [<<"db_x">>]
-         },
-      message :=
-        <<"Some of the required modules and services and internal databases are not loaded">>,
-      path := [<<"catB">>, <<"command2">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{
+        not_loaded_modules => [<<"mod_x">>],
+        not_loaded_services => [<<"service_x">>],
+        not_loaded_internal_databases => [<<"db_x">>]
+    }, [<<"catB">>, <<"command2">>]), Error).
 
 use_dir_auth_user_module_service_and_db_not_loaded(Config) ->
     use_dir_auth_module_service_and_db_not_loaded(<<"user">>, Config).
@@ -1012,18 +1185,53 @@ use_dir_auth_db_not_loaded(UserRole, Config) ->
     Ctx = #{user => jid:make_bare(UserRole, <<"localhost">>)},
     {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
     #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
-    #{extensions :=
-        #{code := deps_not_loaded,
-          not_loaded_internal_databases := [<<"db_x">>]},
-      message := <<"Some of the required internal databases are not loaded">>,
-      path := [<<"catD">>, <<"command2">>]
-     } = Error.
+    ?assertEqual(make_dep_error(#{not_loaded_internal_databases => [<<"db_x">>]}, [<<"catD">>, <<"command2">>]), Error).
 
 use_dir_auth_user_db_not_loaded(Config) ->
     use_dir_auth_db_not_loaded(<<"user">>, Config).
 
 use_dir_auth_admin_db_not_loaded(Config) ->
     use_dir_auth_db_not_loaded(<<"admin">>, Config).
+
+use_dir_multiple_args_module_loaded(Config) ->
+    Doc = <<"{ catE { command(domain1: \"test-domain.com\", domain2: \"localhost\") } }">>,
+    Ctx = #{},
+    {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
+    #{data := #{<<"catE">> := #{<<"command">> := <<"command">>}}} = execute_ast(Config, Ctx2, Ast).
+
+use_dir_multiple_args_module_partially_not_loaded(Config) ->
+    Doc = <<"{ catE { command2(domain1: \"test-domain.com\", domain2: \"localhost\") } }">>,
+    use_dir_multiple_args_module_not_loaded(Config, Doc).
+
+use_dir_multiple_args_module_not_loaded(Config) ->
+    Doc = <<"{ catE { command2(domain1: \"test-domain.com\", domain2: \"test-domain.com\") } } ">>,
+    use_dir_multiple_args_module_not_loaded(Config, Doc).
+
+use_dir_multiple_args_module_not_loaded(Config, Doc) ->
+    Ctx = #{},
+    {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
+    #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
+    ?assertEqual(make_dep_error(#{not_loaded_modules => [<<"mod_b">>]}, [<<"catE">>, <<"command2">>]), Error).
+
+use_dir_arg_list_module_loaded(Config) ->
+    Doc = <<"{ catE { command3(domains: [\"test-domain.com\", \"localhost\"]) } }">>,
+    Ctx = #{},
+    {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
+    #{data := #{<<"catE">> := #{<<"command3">> := <<"command3">>}}} = execute_ast(Config, Ctx2, Ast).
+
+use_dir_arg_list_module_partially_not_loaded(Config) ->
+    Doc = <<"{ catE { command4(domains: [\"test-domain.com\", \"localhost\"]) } }">>,
+    use_dir_arg_list_module_not_loaded(Config, Doc).
+
+use_dir_arg_list_module_not_loaded(Config) ->
+    Doc = <<"{ catE { command4(domains: [\"test-domain.com\", \"test-domain.com\"]) } }">>,
+    use_dir_arg_list_module_not_loaded(Config, Doc).
+
+use_dir_arg_list_module_not_loaded(Config, Doc) ->
+    Ctx = #{},
+    {Ast, Ctx2} = check_directives(Config, Ctx, Doc),
+    #{errors := [Error]} = execute_ast(Config, Ctx2, Ast),
+    ?assertEqual(make_dep_error(#{not_loaded_modules => [<<"mod_b">>]}, [<<"catE">>, <<"command4">>]), Error).
 
 %% Helpers
 
@@ -1049,6 +1257,31 @@ make_error(Phase, Term) ->
 
 make_error(Path, Phase, Term) ->
     #{path => Path, phase => Phase, error_term => Term}.
+
+%% Every value the roster backends can decode must map to a non-null Contact field
+contact_enums_cover_roster_values(_Config) ->
+    [?assertMatch({ok, _}, mongoose_graphql_enum:output(<<"ContactAsk">>, Ask))
+     || Ask <- [subscribe, unsubscribe, both, out, in, none]],
+    [?assertMatch({ok, _}, mongoose_graphql_enum:output(<<"ContactSub">>, Sub))
+     || Sub <- [both, to, from, none]].
+
+make_dep_error(NotLoaded, Path) ->
+    #{extensions => maps:merge(#{code => deps_not_loaded}, NotLoaded),
+      message => dep_error_message(NotLoaded),
+      path => Path}.
+
+dep_error_message(NotLoaded) ->
+    Types = [dep_to_type(T) || T <- [not_loaded_modules, not_loaded_services,
+                                     not_loaded_internal_databases,
+                                     not_loaded_instrumentation_handlers],
+                               maps:is_key(T, NotLoaded)],
+    TypesStr = list_to_binary(string:join(Types, " and ")),
+    <<"Some of the required ", TypesStr/binary, " are not loaded">>.
+
+dep_to_type(not_loaded_modules) -> "modules";
+dep_to_type(not_loaded_services) -> "services";
+dep_to_type(not_loaded_internal_databases) -> "internal databases";
+dep_to_type(not_loaded_instrumentation_handlers) -> "instrumentation handlers".
 
 check_directives(Config, Ctx, Doc) ->
     Ep = ?config(endpoint, Config),
@@ -1090,9 +1323,12 @@ request(Doc, Authorized) ->
     request(undefined, Doc, Authorized).
 
 request(Op, Doc, Authorized) ->
+    request(Op, Doc, Authorized, #{}).
+
+request(Op, Doc, Authorized, Vars) ->
     #{document => Doc,
       operation_name => Op,
-      vars => #{},
+      vars => Vars,
       authorized => Authorized,
       ctx => #{}}.
 
@@ -1231,8 +1467,8 @@ meck_module_and_service_checking(Config) ->
     LoadedServices = [service_a, service_b],
     % gen_mod
     meck:new(gen_mod, [no_link]),
-    meck:expect(gen_mod, is_loaded,
-                fun (Domain, M) -> lists:member(M, maps:get(Domain, LoadedModules, [])) end),
+    meck:expect(gen_mod, loaded_modules,
+                fun(Domain) -> maps:get(Domain, LoadedModules, []) end),
     % mongoose_service
     meck:new(mongoose_service, [no_link]),
     meck:expect(mongoose_service, is_loaded, fun (M) -> lists:member(M, LoadedServices) end),

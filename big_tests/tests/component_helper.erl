@@ -24,10 +24,11 @@
 connect_component(Component) ->
     connect_component(Component, component_start_stream).
 
-connect_component(ComponentOpts, StartStep) ->
+connect_component(ComponentOpts, StartStep) when is_atom(StartStep) ->
+    connect_component(ComponentOpts, [{?MODULE, StartStep}]);
+connect_component(ComponentOpts, StartSteps) when is_list(StartSteps) ->
     Res = escalus_connection:start(ComponentOpts,
-                                   [{?MODULE, StartStep},
-                                    {?MODULE, component_handshake}]),
+                                   StartSteps ++ [{?MODULE, component_handshake}]),
     case Res of
         {ok, Component, _} ->
             {component, ComponentName} = lists:keyfind(component, 1, ComponentOpts),
@@ -47,9 +48,7 @@ disconnect_components(Components, Addr) ->
                            #{name => rpc}).
 
 rpc(M, F, A) ->
-    Node = ct:get_config({hosts, mim, node}),
-    Cookie = escalus_ct:get_config(ejabberd_cookie),
-    escalus_rpc:call(Node, M, F, A, 10000, Cookie).
+    distributed_helper:rpc(distributed_helper:mim(), M, F, A).
 
 cook_connection_step_error(E) ->
     {connection_step_failed, Step, Reason} = E,

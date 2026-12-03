@@ -31,6 +31,8 @@ type AdminQuery{
   vcard: VcardAdminQuery
   "User private storage management"
   private: PrivateAdminQuery
+  "Personal Eventing Protocol management"
+  pep: PepAdminQuery
   "Browse metrics"
   metric: MetricAdminQuery
   "Server statistics"
@@ -43,6 +45,10 @@ type AdminQuery{
   cets: CETSAdminQuery
   "Server info and management"
   server: ServerAdminQuery
+  "Message broadcast management"
+  broadcast: BroadcastAdminQuery
+  "Blocklist management"
+  blocklist: BlocklistAdminQuery
 }
 
 """
@@ -72,8 +78,12 @@ type AdminMutation @protected{
   vcard: VcardAdminMutation
   "User private storage management"
   private: PrivateAdminMutation
+  "Personal Eventing Protocol management"
+  pep: PepAdminMutation
   "Generating upload/download URLs for the files"
   httpUpload: HttpUploadAdminMutation
+  "External service management"
+  externalServices: ExternalServicesAdminMutation
   "Deleting old Offline messages"
   offline: OfflineAdminMutation
   "OAUTH user token management"
@@ -82,6 +92,10 @@ type AdminMutation @protected{
   mnesia: MnesiaAdminMutation
   "Server info and management"
   server: ServerAdminMutation
+  "Message broadcast management"
+  broadcast: BroadcastAdminMutation
+  "Blocklist management"
+  blocklist: BlocklistAdminMutation
 }
 
 type AdminSubscription {

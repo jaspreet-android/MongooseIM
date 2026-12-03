@@ -36,15 +36,20 @@ extra:
     - icon: fontawesome/brands/github
       link: https://github.com/esl/MongooseIM
 plugins:
-  - include-markdown
   - search:
       separator: '[\s\-_,:!=\[\]()"/<>]+|\.(?!\d)|&[lg]t;'
-      lang: en
 extra_css: [css/custom.css]
 markdown_extensions:
+  - pymdownx.snippets:
+      base_path: [doc]
+      check_paths: true
   - pymdownx.highlight:
       linenums: true
-  - pymdownx.superfences
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - admonition
   - pymdownx.tabbed:
       alternate_style: true
@@ -59,20 +64,20 @@ nav:
   - 'Getting Started':
       - 'Installation': 'getting-started/Installation.md'
       - 'Quick Setup': 'getting-started/Quick-setup.md'
+      - 'Docker': 'getting-started/Docker.md'
   - 'User Guide':
       - 'Features': 'user-guide/Features.md'
       - 'Supported Standards': 'user-guide/Supported-standards.md'
       - 'High-level Architecture': 'user-guide/High-level-Architecture.md'
   - Tutorials:
       - 'How to Build MongooseIM from source code': 'tutorials/How-to-build.md'
-      - 'How to build and run MongooseIM docker image': 'tutorials/Docker-build.md'
       - 'How to configure MongooseIM to use CETS instead of Mnesia': 'tutorials/CETS-configure.md'
       - 'How to Set up Push Notifications': 'tutorials/push-notifications/Push-notifications.md'
       - 'How to Set up Push Notifications on the client side': 'tutorials/push-notifications/Push-notifications-client-side.md'
       - 'How to Set up MongoosePush': 'tutorials/push-notifications/MongoosePush-setup.md'
-      - 'How to Set up MongooseICE': 'tutorials/ICE_tutorial.md'
+      - 'How to Set up Coturn': 'tutorials/coturn_tutorial.md'
       - 'How to Build an iOS messaging app': 'tutorials/iOS_tutorial.md'
-      - 'How to Set up Jingle/SIP': 'tutorials/Jingle-SIP-setup.md'
+      - 'XMPP Audio and Video Basics': 'tutorials/jingle.md'
       - 'How to Set up SASL client certificate authentication': 'tutorials/client-certificate.md'
   - 'Open XMPP Extensions':
       - 'MUC light': 'open-extensions/muc_light.md'
@@ -119,7 +124,8 @@ nav:
       - 'mod_auth_token': 'modules/mod_auth_token.md'
       - 'mod_bind2': 'modules/mod_bind2.md'
       - 'mod_blocking': 'modules/mod_blocking.md'
-      - 'mod_bosh': 'modules/mod_bosh.md'
+      - 'mod_blocklist': 'modules/mod_blocklist.md'
+      - 'mod_broadcast': 'modules/mod_broadcast.md'
       - 'mod_caps': 'modules/mod_caps.md'
       - 'mod_cache_users': 'modules/mod_cache_users.md'
       - 'mod_carboncopy': 'modules/mod_carboncopy.md'
@@ -133,16 +139,15 @@ nav:
           - 'RabbitMQ backend': 'modules/mod_event_pusher_rabbit.md'
           - 'SNS backend': 'modules/mod_event_pusher_sns.md'
       - 'mod_extdisco': 'modules/mod_extdisco.md'
+      - 'mod_external_filter': 'modules/mod_external_filter.md'
       - 'mod_fast_auth_token': 'modules/mod_fast_auth_token.md'
       - 'mod_global_distrib': 'modules/mod_global_distrib.md'
       - 'mod_http_upload': 'modules/mod_http_upload.md'
       - 'mod_inbox': 'modules/mod_inbox.md'
-      - 'mod_jingle_sip': 'modules/mod_jingle_sip.md'
       - 'mod_keystore': 'modules/mod_keystore.md'
       - 'mod_last': 'modules/mod_last.md'
       - 'mod_mam': 'modules/mod_mam.md'
       - 'mod_muc': 'modules/mod_muc.md'
-      - 'mod_muc_log': 'modules/mod_muc_log.md'
       - 'mod_muc_light': 'modules/mod_muc_light.md'
       - 'mod_offline': 'modules/mod_offline.md'
       - 'mod_offline_stub': 'modules/mod_offline_stub.md'
@@ -151,20 +156,19 @@ nav:
       - 'mod_privacy': 'modules/mod_privacy.md'
       - 'mod_private': 'modules/mod_private.md'
       - 'mod_pubsub': 'modules/mod_pubsub.md'
+      - 'mod_pubsub_old': 'modules/mod_pubsub_old.md'
       - 'mod_push_service_mongoosepush': 'modules/mod_push_service_mongoosepush.md'
       - 'mod_register': 'modules/mod_register.md'
       - 'mod_roster': 'modules/mod_roster.md'
       - 'mod_sasl2': 'modules/mod_sasl2.md'
       - 'mod_shared_roster_ldap': 'modules/mod_shared_roster_ldap.md'
-      - 'mod_smart_markers': 'modules/mod_smart_markers.md'
       - 'mod_sic': 'modules/mod_sic.md'
+      - 'mod_smart_markers': 'modules/mod_smart_markers.md'
+      - 'mod_stanzaid': 'modules/mod_stanzaid.md'
       - 'mod_stream_management': 'modules/mod_stream_management.md'
       - 'mod_time': 'modules/mod_time.md'
       - 'mod_vcard': 'modules/mod_vcard.md'
       - 'mod_version': 'modules/mod_version.md'
-  - 'REST API':
-      - 'Client/frontend': 'rest-api/Client-frontend.md'
-      - 'Administration backend': 'rest-api/Administration-backend.md'
   - 'GraphQL API':
       - 'User': 'graphql-api/User-GraphQL.md'
       - 'Admin': 'graphql-api/Admin-GraphQL.md'
@@ -186,6 +190,7 @@ nav:
       - 'Release/Installation configuration': 'developers-guide/release_config.md'
       - 'Bootstrap scripts': 'developers-guide/Bootstrap-Scripts.md'
       - 'Testing MongooseIM': 'developers-guide/Testing-MongooseIM.md'
+      - 'Building the documentation': 'developers-guide/Building-the-documentation.md'
       - 'Logging': 'developers-guide/logging.md'
       - 'Hooks and Handlers': 'developers-guide/Hooks-and-handlers.md'
       - 'Hooks description': 'developers-guide/hooks_description.md'
@@ -219,7 +224,13 @@ nav:
       - '6.3.1 to 6.3.2': 'migrations/6.3.1_6.3.2.md'
       - '6.3.3 to 6.4.0': 'migrations/6.3.3_6.4.0.md'
       - '6.4.0 to 6.5.0': 'migrations/6.4.0_6.5.0.md'
-      - '6.5.0 to 6.x.x': 'migrations/6.5.0_6.x.x.md'
+      - '6.5.0 to 6.6.0': 'migrations/6.5.0_6.6.0.md'
+      - '6.6.0 to 6.7.0': 'migrations/6.6.0_6.7.0.md'
+      - '6.7.0 to 6.8.0': 'migrations/6.7.0_6.8.0.md'
+      - '6.8.0 to 6.8.1': 'migrations/6.8.0_6.8.1.md'
+      - '6.8.1 to 6.9.0': 'migrations/6.8.1_6.9.0.md'
+      - '6.9.0 to 6.10.0': 'migrations/6.9.0_6.10.0.md'
+      - '6.10.0 to 6.11.0': 'migrations/6.10.0_6.11.0.md'
       - 'MAM MUC migration helper': 'migrations/jid-from-mam-muc-script.md'
   - 'Contributions to the Ecosystem': 'Contributions.md'
   - 'MongooseIM History': 'History.md'

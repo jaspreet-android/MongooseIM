@@ -15,6 +15,7 @@
 {suites, "tests", adhoc_SUITE}.
 {suites, "tests", amp_big_SUITE}.
 {suites, "tests", anonymous_SUITE}.
+{suites, "tests", auth_http_big_SUITE}.
 {suites, "tests", bind2_SUITE}.
 {suites, "tests", fast_auth_token_SUITE}.
 {suites, "tests", bosh_SUITE}.
@@ -23,29 +24,27 @@
 {suites, "tests", disco_and_caps_SUITE}.
 {suites, "tests", domain_isolation_SUITE}.
 {suites, "tests", extdisco_SUITE}.
+{suites, "tests", external_filter_SUITE}.
 
 {suites, "tests", gdpr_SUITE}.
 {skip_groups, "tests", gdpr_SUITE,
- [retrieve_personal_data_pubsub,
-  remove_personal_data_pubsub],
- "at the moment mod_pubsub doesn't support dynamic domains"}.
+ [retrieve_personal_data_pubsub_old,
+  remove_personal_data_pubsub_old],
+ "mod_pubsub_old doesn't support dynamic domains"}.
 
 {suites, "tests", graphql_SUITE}.
 {suites, "tests", graphql_sse_SUITE}.
 {suites, "tests", graphql_account_SUITE}.
+{suites, "tests", graphql_broadcast_SUITE}.
 {suites, "tests", graphql_domain_SUITE}.
 {suites, "tests", graphql_inbox_SUITE}.
 {suites, "tests", graphql_last_SUITE}.
 
 {suites, "tests", graphql_muc_SUITE}.
-{skip_cases, "tests", graphql_muc_SUITE,
-  [user_try_create_instant_room_with_nonexistent_subdomain,
-   admin_try_create_instant_room_with_nonexistent_subdomain],
-  "these tests are based on an error response from s2s"
-  " which doesn't support dynamic domains"}.
 
 {suites, "tests", graphql_muc_light_SUITE}.
 {suites, "tests", graphql_private_SUITE}.
+{suites, "tests", graphql_pep_SUITE}.
 {suites, "tests", graphql_roster_SUITE}.
 {suites, "tests", graphql_session_SUITE}.
 {suites, "tests", graphql_stanza_SUITE}.
@@ -57,7 +56,9 @@
 {suites, "tests", graphql_mnesia_SUITE}.
 {suites, "tests", graphql_cets_SUITE}.
 {suites, "tests", graphql_http_upload_SUITE}.
+{suites, "tests", graphql_external_services_SUITE}.
 {suites, "tests", graphql_metric_SUITE}.
+{suites, "tests", graphql_blocklist_SUITE}.
 {suites, "tests", inbox_SUITE}.
 {suites, "tests", inbox_extensions_SUITE}.
 {suites, "tests", login_SUITE}.
@@ -68,8 +69,11 @@
 {suites, "tests", metrics_roster_SUITE}.
 {suites, "tests", metrics_session_SUITE}.
 {suites, "tests", mod_blocking_SUITE}.
+{suites, "tests", mod_broadcast_SUITE}.
+{suites, "tests", mod_event_pusher_http_SUITE}.
 {suites, "tests", mod_http_upload_SUITE}.
 {suites, "tests", mod_ping_SUITE}.
+{suites, "tests", mod_stanzaid_SUITE}.
 {suites, "tests", mod_time_SUITE}.
 {suites, "tests", mod_version_SUITE}.
 {suites, "tests", mongooseimctl_SUITE}.
@@ -80,20 +84,23 @@
  "at the moment S2S doesn't support dynamic domains "
  "(requires mod_register creating CT users)"}.
 
-{suites, "tests", muc_http_api_SUITE}.
 {suites, "tests", muc_light_SUITE}.
-{suites, "tests", muc_light_legacy_SUITE}.
-{suites, "tests", muc_light_http_api_SUITE}.
 {suites, "tests", oauth_SUITE}.
 {suites, "tests", offline_SUITE}.
 {suites, "tests", offline_stub_SUITE}.
+{suites, "tests", pep_SUITE}.
 {suites, "tests", presence_SUITE}.
 {suites, "tests", privacy_SUITE}.
 {suites, "tests", private_SUITE}.
+{suites, "tests", push_SUITE}.
+
+{suites, "tests", push_integration_SUITE}.
+{skip_groups, "tests", push_integration_SUITE,
+ [pubsub_ful, pubsub_ful_with_rules],
+ "at the moment mod_pubsub doesn't support dynamic domains"}.
+
 {suites, "tests", race_conditions_SUITE}.
 {suites, "tests", rdbms_SUITE}.
-{suites, "tests", rest_SUITE}.
-{suites, "tests", rest_client_SUITE}.
 {suites, "tests", sasl_SUITE}.
 {suites, "tests", sasl_external_SUITE}.
 {suites, "tests", sasl2_SUITE}.
@@ -119,7 +126,6 @@
 {suites, "tests", dynamic_domains_SUITE}.
 {suites, "tests", graphql_server_SUITE}.
 {suites, "tests", last_SUITE}.
-{suites, "tests", metrics_api_SUITE}.
 {suites, "tests", persistent_cluster_id_SUITE}.
 {suites, "tests", service_domain_db_SUITE}.
 
@@ -146,4 +152,5 @@
             ct_markdown_errors_hook,
             ct_mongoose_log_hook,
             {ct_mongoose_log_hook, [{host, mim2}, {print_init_and_done_for_testcases, false}]},
-            {ct_mongoose_log_hook, [{host, mim3}, {print_init_and_done_for_testcases, false}]}]}.
+            {ct_mongoose_log_hook, [{host, mim3}, {print_init_and_done_for_testcases, false}]},
+            cth_error_report]}.

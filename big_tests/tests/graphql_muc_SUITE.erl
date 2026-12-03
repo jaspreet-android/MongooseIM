@@ -216,6 +216,7 @@ domain_admin_muc_tests() ->
     ].
 
 init_per_suite(Config) ->
+    expect_unresolvable_domain_errors(),
     HostType = domain_helper:host_type(),
     SecondaryHostType = domain_helper:secondary_host_type(),
     Config2 = escalus:init_per_suite(Config),
@@ -278,6 +279,14 @@ maybe_enable_mam() ->
             dynamic_modules:ensure_modules(domain_helper:host_type(), [{mod_mam, MAMOpts}]),
             true
     end.
+
+%% Several cases address rooms or users on domains this node does not serve.
+%% Routing falls through to S2S, whose DNS and SRV lookups then fail - 4 DNS
+%% and 2 SRV in each of admin_muc_configured and user_muc_configured,
+%% 2 DNS and 1 SRV in domain_admin_muc.
+expect_unresolvable_domain_errors() ->
+    cth_error_report:expect({what, s2s_dns_lookup_failed}, 10),
+    cth_error_report:expect({what, s2s_srv_lookup_failed}, 5).
 
 ensure_muc_started() ->
     SecondaryHostType = domain_helper:secondary_host_type(),
@@ -528,7 +537,12 @@ admin_kick_user_story(Config, Alice, Bob) ->
     escalus:assert(is_presence_with_type, [<<"unavailable">>], KickStanza),
     ?assertEqual(Reason,
                  exml_query:path(KickStanza, [{element, <<"x">>}, {element, <<"item">>},
-                                              {element, <<"reason">>}, cdata])).
+                                              {element, <<"reason">>}, cdata])),
+    %% Kicking a non-existent nick succeeds in the current implementation
+    Res1 = kick_user(RoomJID, <<"there_is_no_such_person">>, Reason, Config),
+    ?assertNotEqual(nomatch, binary:match(get_ok_value(?KICK_USER_PATH, Res1),
+                                          <<"successfully">>)),
+    ok.
 
 admin_try_kick_user_from_room_without_moderators(Config) ->
     muc_helper:story_with_room(Config, [], [{alice, 1}, {bob, 1}],
@@ -1201,24 +1215,36 @@ user_invite_user_story(Config, Alice, Bob) ->
                  exml_query:path(Stanza, [{element, <<"x">>}, {attr, <<"jid">>}])).
 
 user_kick_user(Config) ->
-    muc_helper:story_with_room(Config, [], [{alice, 1}, {bob, 1}], fun user_kick_user_story/3).
+    muc_helper:story_with_room(Config, [], [{alice, 1}, {bob, 1}, {kate, 1}], fun user_kick_user_story/4).
 
-user_kick_user_story(Config, Alice, Bob) ->
+user_kick_user_story(Config, Alice, Bob, Kate) ->
     RoomJIDBin = ?config(room_jid, Config),
     RoomJID = jid:from_binary(RoomJIDBin),
     BobNick = <<"Bobek">>,
     Reason = <<"You are too loud">>,
     enter_room(RoomJID, Alice, <<"ali">>),
     enter_room(RoomJID, Bob, BobNick),
+    enter_room(RoomJID, Kate, <<"kitkat">>),
+    escalus:wait_for_stanzas(Alice, 3, 100),
+    escalus:wait_for_stanzas(Bob, 3, 100),
+    escalus:wait_for_stanzas(Kate, 3, 100),
     Res = user_kick_user(Alice, RoomJID, BobNick, Reason, Config),
     ?assertNotEqual(nomatch, binary:match(get_ok_value(?KICK_USER_PATH, Res),
                                           <<"successfully">>)),
-    escalus:wait_for_stanzas(Bob, 2),
+    %% Bob finds out he's been kicked.
     KickStanza = escalus:wait_for_stanza(Bob),
-    escalus:assert(is_presence_with_type, [<<"unavailable">>], KickStanza),
+    ?assert(is_unavailable_presence(KickStanza)),
     ?assertEqual(Reason,
                  exml_query:path(KickStanza, [{element, <<"x">>}, {element, <<"item">>},
-                                              {element, <<"reason">>}, cdata])).
+                                              {element, <<"reason">>}, cdata])),
+    %% Kate finds out Bob is kicked.
+    ?assert(is_unavailable_presence(escalus:wait_for_stanza(Kate))),
+    %% **NOTE**: Alice is a moderator so Bob is kicked through
+    %% her. She receives and IQ result.
+    AliceReceives = escalus:wait_for_stanzas(Alice, 2, 100),
+    escalus:assert_many([fun is_unavailable_presence/1, fun escalus_pred:is_iq_result/1],
+                        AliceReceives),
+    ok.
 
 user_try_kick_user_without_moderator_resource(Config) ->
     muc_helper:story_with_room(Config, [], [{alice, 1}, {bob, 1}],
@@ -1255,7 +1281,12 @@ user_send_message_to_room_story(Config, _Alice, Bob) ->
     ?assertNotEqual(nomatch, binary:match(get_ok_value(?SEND_MESSAGE_PATH, Res),
                                           <<"successfully">>)),
     assert_is_message_correct(RoomJID, BobNick, <<"groupchat">>, Message,
-                              escalus:wait_for_stanza(Bob)).
+                              escalus:wait_for_stanza(Bob)),
+    % Message to a non-existent room succeeds in the current implementation
+    Res1 = user_send_message_to_room(Bob, ?NONEXISTENT_ROOM, Message, null, Config),
+    ?assertNotEqual(nomatch, binary:match(get_ok_value(?SEND_MESSAGE_PATH, Res1),
+                                          <<"successfully">>)),
+    ok.
 
 user_send_message_to_room_with_specified_res(Config) ->
     muc_helper:story_with_room(Config, [], [{alice, 1}, {bob, 2}],
@@ -1882,7 +1913,7 @@ assert_user_affiliation(RoomJID, User, Aff) ->
 rand_name() ->
     rpc(mim(), mongoose_bin, gen_from_crypto, []).
 
--spec assert_room_users([{jid:jid(), binary(), binary()}], [map()]) -> ok.
+-spec assert_room_users([{binary() | null | undefined, binary(), binary()}], [map()]) -> ok.
 assert_room_users(Expected, Actual) ->
     ActualTuples = [{JID, Nick, Role} || #{<<"jid">> := JID, <<"role">> := Role, <<"nick">> := Nick} <- Actual],
     ?assertEqual(lists:sort(Expected), lists:sort(ActualTuples)).
@@ -1943,8 +1974,7 @@ assert_default_room_config(Response) ->
                    <<"password">> := <<>>,
                    <<"anonymous">> := true,
                    <<"mayGetMemberList">> := [],
-                   <<"maxUsers">> := 200,
-                   <<"logging">> := false}, get_ok_value(?GET_ROOM_CONFIG_PATH, Response)).
+                   <<"maxUsers">> := 200}, get_ok_value(?GET_ROOM_CONFIG_PATH, Response)).
 
 atom_to_enum_item(null) -> null;
 atom_to_enum_item(Atom) -> string:uppercase(atom_to_binary(Atom)).
@@ -2106,3 +2136,6 @@ user_list_room_affiliations(User, Room, Aff, Config) ->
 
 room_to_bin(RoomJIDBin) when is_binary(RoomJIDBin) ->RoomJIDBin;
 room_to_bin(RoomJID) -> jid:to_binary(RoomJID).
+
+is_unavailable_presence(Stanza) ->
+    escalus_pred:is_presence_with_type(<<"unavailable">>, Stanza).

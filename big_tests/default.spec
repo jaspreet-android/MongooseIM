@@ -16,6 +16,7 @@
 {suites, "tests", adhoc_SUITE}.
 {suites, "tests", amp_big_SUITE}.
 {suites, "tests", anonymous_SUITE}.
+{suites, "tests", auth_http_big_SUITE}.
 {suites, "tests", bind2_SUITE}.
 {suites, "tests", fast_auth_token_SUITE}.
 {suites, "tests", bosh_SUITE}.
@@ -23,10 +24,12 @@
 {suites, "tests", connect_SUITE}.
 {suites, "tests", disco_and_caps_SUITE}.
 {suites, "tests", extdisco_SUITE}.
+{suites, "tests", external_filter_SUITE}.
 {suites, "tests", gdpr_SUITE}.
 {suites, "tests", graphql_SUITE}.
 {suites, "tests", graphql_sse_SUITE}.
 {suites, "tests", graphql_account_SUITE}.
+{suites, "tests", graphql_broadcast_SUITE}.
 {suites, "tests", graphql_domain_SUITE}.
 {suites, "tests", graphql_inbox_SUITE}.
 {suites, "tests", graphql_last_SUITE}.
@@ -34,6 +37,7 @@
 {suites, "tests", graphql_muc_light_SUITE}.
 {suites, "tests", graphql_offline_SUITE}.
 {suites, "tests", graphql_private_SUITE}.
+{suites, "tests", graphql_pep_SUITE}.
 {suites, "tests", graphql_roster_SUITE}.
 {suites, "tests", graphql_session_SUITE}.
 {suites, "tests", graphql_stanza_SUITE}.
@@ -44,7 +48,9 @@
 {suites, "tests", graphql_cets_SUITE}.
 {suites, "tests", graphql_vcard_SUITE}.
 {suites, "tests", graphql_http_upload_SUITE}.
+{suites, "tests", graphql_external_services_SUITE}.
 {suites, "tests", graphql_metric_SUITE}.
+{suites, "tests", graphql_blocklist_SUITE}.
 {suites, "tests", inbox_SUITE}.
 {suites, "tests", inbox_extensions_SUITE}.
 {suites, "tests", login_SUITE}.
@@ -55,29 +61,29 @@
 {suites, "tests", metrics_roster_SUITE}.
 {suites, "tests", metrics_session_SUITE}.
 {suites, "tests", mod_blocking_SUITE}.
+{suites, "tests", mod_broadcast_SUITE}.
 {suites, "tests", mod_event_pusher_http_SUITE}.
 {suites, "tests", mod_event_pusher_rabbit_SUITE}.
 {suites, "tests", mod_event_pusher_sns_SUITE}.
 {suites, "tests", mod_http_upload_SUITE}.
 {suites, "tests", mod_ping_SUITE}.
+{suites, "tests", mod_stanzaid_SUITE}.
 {suites, "tests", mod_time_SUITE}.
 {suites, "tests", mod_version_SUITE}.
 {suites, "tests", mongoose_cassandra_SUITE}.
 {suites, "tests", mongoose_elasticsearch_SUITE}.
 {suites, "tests", mongooseimctl_SUITE}.
 {suites, "tests", muc_SUITE}.
-{suites, "tests", muc_http_api_SUITE}.
 {suites, "tests", muc_light_SUITE}.
-{suites, "tests", muc_light_http_api_SUITE}.
-{suites, "tests", muc_light_legacy_SUITE}.
 {suites, "tests", oauth_SUITE}.
 {suites, "tests", offline_SUITE}.
 {suites, "tests", offline_stub_SUITE}.
 {suites, "tests", pep_SUITE}.
+{suites, "tests", pep_old_SUITE}.
 {suites, "tests", presence_SUITE}.
 {suites, "tests", privacy_SUITE}.
 {suites, "tests", private_SUITE}.
-{suites, "tests", pubsub_SUITE}.
+{suites, "tests", pubsub_old_SUITE}.
 {suites, "tests", pubsub_s2s_SUITE}.
 {suites, "tests", push_SUITE}.
 {suites, "tests", push_http_SUITE}.
@@ -85,8 +91,6 @@
 {suites, "tests", push_pubsub_SUITE}.
 {suites, "tests", race_conditions_SUITE}.
 {suites, "tests", rdbms_SUITE}.
-{suites, "tests", rest_SUITE}.
-{suites, "tests", rest_client_SUITE}.
 {suites, "tests", sasl_SUITE}.
 {suites, "tests", sasl_external_SUITE}.
 {suites, "tests", sasl2_SUITE}.
@@ -103,6 +107,7 @@
 {suites, "tests", cets_disco_SUITE}.
 {suites, "tests", start_node_id_SUITE}.
 {suites, "tests", tr_util_SUITE}.
+{suites, "tests", cth_error_report_SUITE}.
 
 %% the below suites restart MIM nodes, so they were moved to the end
 %% to minimise impact on other tests
@@ -111,10 +116,8 @@
 {suites, "tests", component_SUITE}.
 {suites, "tests", dynamic_domains_SUITE}.
 {suites, "tests", graphql_server_SUITE}.
-{suites, "tests", jingle_SUITE}.
 {suites, "tests", last_SUITE}.
 {suites, "tests", local_iq_SUITE}.
-{suites, "tests", metrics_api_SUITE}.
 {suites, "tests", mod_global_distrib_SUITE}.
 {suites, "tests", persistent_cluster_id_SUITE}.
 {suites, "tests", s2s_SUITE}.
@@ -138,5 +141,6 @@
             {ct_mongoose_log_hook, [{host, mim2}, {print_init_and_done_for_testcases, false}]},
             {ct_mongoose_log_hook, [{host, mim3}, {print_init_and_done_for_testcases, false}]},
             ct_progress_hook,
-            ct_markdown_errors_hook
+            ct_markdown_errors_hook,
+            cth_error_report
 ]}.

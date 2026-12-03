@@ -1,8 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -e
-# master from 2025-12-19
-MIM_DOCKER_VERSION=ab618585cf3a38d8648f5f5aa276bffa609c2a14
+# master from 2026-05-22
+MIM_DOCKER_VERSION=b0c5507c3d6bb4e85167718368fbe21910417574
 
 # We use output of generate_vsn, because it does not contain illegal characters, returns
 # git tag when building from tag itself, and is unique in any other case
@@ -23,15 +23,15 @@ fi
 
 echo "Tag: ${DOCKERHUB_TAG}"
 
-export IMAGE_TAG=${DOCKERHUB_ORG}/${DOCKERHUB_REPO}:${DOCKERHUB_TAG}
+export IMAGE_TAG=${DOCKERHUB_ORG}/${DOCKERHUB_REPO_PRIV}:${DOCKERHUB_TAG}
 
 if [ -d mongooseim-docker ]; then
     # We already have mongooseim-docker, just fetch the required version
     cd mongooseim-docker
     git fetch
-    git checkout "$MIM_DOCKER_VERSION"
 else
-    git clone https://github.com/esl/mongooseim-docker.git
+    git clone git@github.com:esl/mongooseim-docker.git
     cd mongooseim-docker
-    git checkout "$MIM_DOCKER_VERSION"
 fi
+
+git checkout "$MIM_DOCKER_VERSION"

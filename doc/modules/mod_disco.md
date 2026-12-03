@@ -1,3 +1,5 @@
+# mod_disco
+
 ## Module Description
 
 Implements [XEP-0030: Service Discovery](http://xmpp.org/extensions/xep-0030.html). The module itself provides only the essential disco interface, the actual capabilities announced by Service Discovery are gathered via executing a fold-type hook.
@@ -41,7 +43,7 @@ Keys and their values for each entry:
 * **Default:** `true`
 * **Example:** `users_can_see_hidden_services = false`
 
-MongooseIM node with this option set to `false` will exclude ["hidden components"](../listeners/listen-components.md#listenservicehidden_components)
+MongooseIM node with this option set to `false` will exclude ["hidden components"](../listeners/listen-components.md#listencomponenthidden_components)
 from disco results sent to clients (identified by bare or full JID).
 Other entities, with empty username part in their JIDs (e.g. `component.example.com`),
 will still receive full disco results.

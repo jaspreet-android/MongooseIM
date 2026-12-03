@@ -18,7 +18,7 @@
 
 -ignore_xref([start_link/0, sync_local/0, ping/1,
               init/1, handle_call/3, handle_cast/2, handle_info/2,
-              code_change/3, terminate/2]).
+              code_change/3, terminate/2, enabled/0]).
 
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
@@ -78,13 +78,8 @@ all_members() ->
 
 force_check_for_updates() ->
     %% Send a broadcast message.
-    case all_members() of
-        [_|_] = Pids ->
-            [Pid ! check_for_updates || Pid <- Pids],
-            ok;
-        _ ->
-            ok
-    end.
+    [Pid ! check_for_updates || Pid <- all_members()],
+    ok.
 
 %% Ensure that all pending check_for_updates messages are received by this node,
 %% even if they are sent by other nodes in the cluster.

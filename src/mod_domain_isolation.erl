@@ -83,12 +83,11 @@ maybe_send_back_error(From, To, Acc, FPacketAcc) ->
         <<"error">> -> %% Never reply to the errors
             FPacketAcc;
         _ ->
-            Err = mongoose_xmpp_errors:service_unavailable(<<"en">>,
-                    <<"Filtered by the domain isolation">>),
+            Err = mongoose_xmpp_errors:service_unavailable(<<"Filtered by the domain isolation">>),
             Acc2 = mongoose_acc:set_permanent(domain_isolation, ignore, true, Acc),
             send_back_error(Err, From, To, Acc2),
             drop
-   end.
+    end.
 
 -spec send_back_error(Etype, From, To, Acc) -> Acc when
     Etype :: exml:element(),
@@ -97,4 +96,4 @@ maybe_send_back_error(From, To, Acc, FPacketAcc) ->
     Acc :: mongoose_acc:t().
 send_back_error(Etype, From, To, Acc) ->
     {Acc1, Err} = jlib:make_error_reply(Acc, Etype),
-    ejabberd_router:route(To, From, Acc1, Err).
+    mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1)).

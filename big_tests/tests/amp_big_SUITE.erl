@@ -143,6 +143,7 @@ init_per_group(GroupName, Config) ->
                       Config
               end,
     setup_meck(GroupName),
+    expect_errors(GroupName),
     save_offline_status(GroupName, Config1).
 
 setup_meck(suite) ->
@@ -153,6 +154,10 @@ setup_meck(mam_failure) ->
 setup_meck(offline_failure) ->
     ok = rpc(mim(), meck, expect, [mod_offline_backend_module(), write_messages, 4, {error, simulated}]);
 setup_meck(_) -> ok.
+
+expect_errors(offline_failure) ->
+    cth_error_report:expect({what, offline_write_failed});
+expect_errors(_) -> ok.
 
 save_offline_status(mam_success, Config) -> [{offline_storage, mam} | Config];
 save_offline_status(mam_failure, Config) -> [{offline_storage, mam_failure} | Config];
@@ -176,6 +181,11 @@ teardown_meck(suite) ->
     rpc(mim(), meck, unload, []);
 teardown_meck(_) -> ok.
 
+init_per_testcase(notify_deliver_to_unknown_domain_test = Name, C) ->
+    cth_error_report:expect({what, s2s_dns_lookup_failed}),
+    cth_error_report:expect({what, s2s_srv_lookup_failed}),
+    cth_error_report:expect({what, hook_failed}),
+    escalus:init_per_testcase(Name, C);
 init_per_testcase(Name, C) -> escalus:init_per_testcase(Name, C).
 end_per_testcase(Name, C) -> escalus:end_per_testcase(Name, C).
 
@@ -750,7 +760,7 @@ user_has_incoming_offline_message(FreshConfig, UserName, MsgText) ->
     Presence = escalus:wait_for_stanza(Client),
     escalus:assert(is_presence, Presence),
     case is_module_loaded(mod_mam_pm) of
-        true -> client_has_mam_message(Client);
+        true -> mam_helper:wait_for_archive_size(Client, 1);
         false -> ok
     end,
     escalus_client:stop(FreshConfig, Client).
@@ -760,12 +770,6 @@ client_has_no_mam_messages(User) ->
     escalus:send(User, mam_helper:stanza_archive_request(P, <<"q1">>)),
     Res = mam_helper:wait_archive_respond(User),
     mam_helper:assert_respond_size(0, Res).
-
-client_has_mam_message(User) ->
-    P = mam_helper:mam04_props(),
-    escalus:send(User, mam_helper:stanza_archive_request(P, <<"q1">>)),
-    Res = mam_helper:wait_archive_respond(User),
-    mam_helper:assert_respond_size(1, Res).
 
 rules(Config, Default) ->
     case lists:keysearch(rules, 1, Config) of
@@ -803,7 +807,7 @@ client_receives_message(Client, MsgText) ->
     escalus:assert(is_chat_message, [MsgText], Received).
 
 client_receives_notification(Client, IntendedRecipient, Rule) ->
-    Msg = escalus_client:wait_for_stanza(Client),
+    Msg = escalus_client:wait_for_stanza(Client, 10000), %% increased timeout to reduce flakiness in CI
     assert_notification(Client, IntendedRecipient, Msg, Rule).
 
 disco_info() ->

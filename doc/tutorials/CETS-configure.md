@@ -1,3 +1,5 @@
+# How to configure MongooseIM to use CETS instead of Mnesia
+
 ## CETS Config Example
 
 [CETS](https://github.com/esl/cets/) is a library, which allows to replicate in-memory data
@@ -23,20 +25,17 @@ If you want to use CETS instead of Mnesia, ensure that these options are set:
 [modules.mod_stream_management]
   backend = "cets"
 
-[modules.mod_bosh]
-  backend = "cets"
-
 [modules.mod_muc]
   online_backend = "cets"
 
-[modules.mod_jingle_sip]
+[services.service_bosh]
   backend = "cets"
 ```
 
 Ensure that `outgoing_pools` are configured with RDBMS, so CETS could get a list of MongooseIM nodes, which use the same
 relational database and cluster them together.
 
-A preferred way to install MongooseIM is [Helm Charts](https://github.com/esl/MongooseHelm/) on Kubernetes, so it allows
+A preferred way to install MongooseIM is [Helm Charts](https://trymongoose.im/downloads#helm) on Kubernetes, so it allows
 to set `volatileDatabase` to `cets` and the values would be applied using Helm's templates
 
 

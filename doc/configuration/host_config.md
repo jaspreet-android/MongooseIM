@@ -1,3 +1,5 @@
+# Options: Host config
+
 The `host_config` section is used to configure options for specific XMPP domains or for host types, which are used to group multiple domains.
 For each domain or host type requiring such options, a `host_config` section needs to be created with the following format:
 
@@ -208,7 +210,7 @@ c2s = [
 The `register` rule is defined only for `domain2.com`.
 
 !!! Note
-    Some access rules are checked outside of the context of any domain, e.g. the [access rule for external components](../listeners/listen-components.md#listenserviceaccess) - defining them in `host_config` would have no effect.
+    Some access rules are checked outside of the context of any domain, e.g. the [access rule for external components](../listeners/listen-components.md#listencomponentaccess) - defining them in `host_config` would have no effect.
 
 ### `host_config.s2s`
 

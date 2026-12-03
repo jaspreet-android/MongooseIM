@@ -1,7 +1,14 @@
 %% @doc Manage starting and stopping of configured listeners
 -module(mongoose_listener).
 
+-include_lib("public_key/include/public_key.hrl").
+
 -include("mongoose_logger.hrl").
+
+-behaviour(mongoose_instrument_probe).
+
+% mongoose_instrument_probe
+-export([probe/3]).
 
 %% API
 -export([start/0, stop/0]).
@@ -60,6 +67,7 @@
 -type init_args() :: {transport_module(), ranch:ref(), options()}.
 -type connection_type() :: c2s | s2s | component | http.
 
+-type proxy_details() :: #{proxy := false} | #{proxy := true, version := 1 | 2}.
 -type connection_details() :: #{
         proxy        := boolean(),
         version      => 1 | 2,
@@ -71,6 +79,9 @@
 
 -export_type([options/0, init_args/0, connection_type/0,
               transport_module/0, connection_details/0, id/0]).
+
+-define(INVALID_CERTIFICATE, -32768).
+-define(NOT_YET_VALID_CERTIFICATE, -32767).
 
 %% API
 
@@ -121,7 +132,35 @@ listener_instrumentation(Opts = #{module := Module}) ->
             Module:instrumentation(Opts);
         false ->
             []
-    end.
+    end ++ default_instrumentation(Opts).
+
+default_instrumentation(#{tls := Tls, port := Port, ip_tuple := IPTuple, proto := Proto}) ->
+    ListenerId = iolist_to_binary(io_lib:format("~s@~s/~p", [inet:ntoa(IPTuple), Proto, Port])),
+    [{tls_cert_remaining_days, #{listener_id => ListenerId},
+      #{probe => #{module => ?MODULE, extra => #{tls => Tls}},
+        metrics => #{count => gauge}}}];
+default_instrumentation(_Opts) ->
+    [].
+
+-spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels(), mongoose_instrument:extra()) ->
+    mongoose_instrument:measurements().
+probe(tls_cert_remaining_days, _Labels, #{tls := #{certfile := Certfile}}) ->
+    {ok, PemBin} = file:read_file(Certfile),
+    [PemEntry | _] = public_key:pem_decode(PemBin),
+    % Certificate validity in days:
+    % -32768 - invalid certificate, -32767 - not yet valid, else days to expiry (negative indicates expired)
+    Count =
+        case cert_utils:get_validity(PemEntry) of
+            error ->
+                ?INVALID_CERTIFICATE;
+            {NotBefore, NotAfter} ->
+                Now = calendar:datetime_to_gregorian_seconds(calendar:universal_time()),
+                if
+                    Now < NotBefore -> ?NOT_YET_VALID_CERTIFICATE;
+                    true -> (NotAfter - Now) div (24 * 60 * 60)
+                end
+        end,
+    #{count => Count}.
 
 -spec suspend_listeners_and_shutdown_connections() -> StoppedCount :: non_neg_integer().
 suspend_listeners_and_shutdown_connections() ->
@@ -141,7 +180,7 @@ get_typed_listeners() ->
     Listeners1 = [{cowboy, ejabberd_cowboy:ref(Listener)}
                   || {Listener, _, _, [ejabberd_cowboy]} <- Children],
     Listeners2 = [{ranch, Ref}
-                  || {Ref, _, _, [mongoose_c2s_listener]} <- Children],
+                  || {Ref, _, _, [mongoose_c2s_listener | _]} <- Children],
     Listeners1 ++ Listeners2.
 
 -spec broadcast_c2s_shutdown_sup() -> StoppedCount :: non_neg_integer().
@@ -191,39 +230,44 @@ broadcast_c2s_shutdown_to_regular_c2s_connections(TypedListeners) ->
     (ranch:ref(), ranch_tcp, options()) ->
         {ok, inet:socket(), connection_details()} | {error, term()};
     (ranch:ref(), ranch_ssl, options()) ->
-        {ok, ssl:sslsocket(), connection_details()} | {error, term()};
-    (ranch:ref(), module(), options()) ->
-        {ok, term(), connection_details()} | {error, term()}.
-read_connection_details(Ref, _Transport, #{proxy_protocol := true}) ->
-    {ok, #{src_address := PeerIp, src_port := PeerPort, dest_address := DestAddr,
-           dest_port := DesPort, version := Version}} = ranch:recv_proxy_header(Ref, 1000),
+        {ok, ssl:sslsocket(), connection_details()} | {error, term()}.
+read_connection_details(Ref, Transport, #{proxy_protocol := true}) ->
+    case ranch:recv_proxy_header(Ref, 1000) of
+        {ok, #{src_address := PeerIp, src_port := PeerPort, dest_address := DestAddr,
+               dest_port := DesPort, version := Version}} ->
+            {ok, Socket} = ranch:handshake(Ref),
+            {ok, Socket, #{proxy => true,
+                           src_address => PeerIp,
+                           src_port => PeerPort,
+                           dest_address => DestAddr,
+                           dest_port => DesPort,
+                           version => Version}};
+        %% A header relaying no addresses, like the v2 LOCAL one a proxy sends for its
+        %% own health checks.
+        {ok, #{version := Version}} ->
+            connection_details(Ref, Transport, #{proxy => true, version => Version});
+        {error, protocol_error, Reason} ->
+            {error, {proxy_protocol, Reason}};
+        {error, Reason} ->
+            {error, {proxy_protocol, Reason}}
+    end;
+read_connection_details(Ref, Transport, _Opts) ->
+    connection_details(Ref, Transport, #{proxy => false}).
+
+-spec connection_details(ranch:ref(), ranch_tcp, proxy_details()) ->
+                            {ok, inet:socket(), connection_details()} | {error, term()};
+                        (ranch:ref(), ranch_ssl, proxy_details()) ->
+                            {ok, ssl:sslsocket(), connection_details()} | {error, term()}.
+connection_details(Ref, Transport, Details) ->
     {ok, Socket} = ranch:handshake(Ref),
-    {ok, Socket, #{proxy => true,
-                   src_address => PeerIp,
-                   src_port => PeerPort,
-                   dest_address => DestAddr,
-                   dest_port => DesPort,
-                   version => Version}};
-read_connection_details(Ref, ranch_tcp, _Opts) ->
-    {ok, Socket} = ranch:handshake(Ref),
-    {ok, {DestAddr, DestPort}} = ranch_tcp:sockname(Socket),
-    {ok, {SrcAddr, SrcPort}} = ranch_tcp:peername(Socket),
-    ranch_tcp:setopts(Socket, [{active, once}]),
-    {ok, Socket, #{proxy => false,
-                   src_address => SrcAddr,
-                   src_port => SrcPort,
-                   dest_address => DestAddr,
-                   dest_port => DestPort}};
-read_connection_details(Ref, ranch_ssl, _Opts) ->
-    {ok, Socket} = ranch:handshake(Ref),
-    {ok, {DestAddr, DestPort}} = ranch_ssl:sockname(Socket),
-    {ok, {SrcAddr, SrcPort}} = ranch_ssl:peername(Socket),
-    ranch_ssl:setopts(Socket, [{active, once}]),
-    {ok, Socket, #{proxy => false,
-                   src_address => SrcAddr,
-                   src_port => SrcPort,
-                   dest_address => DestAddr,
-                   dest_port => DestPort}}.
+    maybe
+        {ok, {DestAddr, DestPort}} ?= Transport:sockname(Socket),
+        {ok, {SrcAddr, SrcPort}} ?= Transport:peername(Socket),
+        {ok, Socket, Details#{src_address => SrcAddr,
+                              src_port => SrcPort,
+                              dest_address => DestAddr,
+                              dest_port => DestPort}}
+    end.
 
 %% @doc Create a unique ID based on the listening socket address
 -spec listener_id(options()) -> id().

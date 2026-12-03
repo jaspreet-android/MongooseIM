@@ -41,6 +41,9 @@ else
 SED := gsed
 endif
 
+dialyzer: mim_ct_rest
+	ERL_LIBS=../_build/default/lib ../rebar3 dialyzer
+
 test_clean: get-deps
 	rm -rf tests/*.beam
 	$(MAKE) test
@@ -107,7 +110,7 @@ priv/ssl/cert.pem priv/ssl/key.pem priv/ssl/cacert.pem: \
 console: $(PREPARE)
 	erl $(COMMON_OPTS) $(ADD_OPTS) -s run_common_test init
 
-compile: get-deps deps
+compile: get-deps
 	@ERL_LIBS="../_build/prod/lib" $(RUN) $(REBAR) compile
 
 get-deps:
@@ -118,8 +121,3 @@ clean:
 	-@rm priv/ssl/*
 	-@rm -rf tests/*.beam > /dev/null 2>&1
 	-@$(REBAR) clean > /dev/null 2>&1
-
-# to compile esip.
-# It should able to find stun.hrl. But searching paths are hardcoded
-deps:
-	ln -fs `pwd`/_build/default/lib deps

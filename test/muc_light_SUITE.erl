@@ -19,7 +19,8 @@ all() ->
     [
      {group, aff_changes},
      {group, rsm_disco},
-     {group, codec}
+     {group, codec},
+     {group, remove_user}
     ].
 
 groups() ->
@@ -32,7 +33,8 @@ groups() ->
                               rsm_disco_success,
                               rsm_disco_item_not_found
                              ]},
-     {codec, [sequence], [codec_calls]}
+     {codec, [sequence], [codec_calls]},
+     {remove_user, [sequence], [remove_user_skips_failed_rooms]}
     ].
 
 init_per_suite(Config) ->
@@ -59,16 +61,26 @@ init_per_testcase(codec_calls, Config) ->
     ok = mnesia:start(),
     {ok, _} = application:ensure_all_started(exometer_core),
     mongooseim_helper:start_link_loaded_hooks(),
-    ejabberd_router:start_link(),
+    mongoose_router:start(),
     mim_ct_sup:start_link(ejabberd_sup),
     mongoose_modules:start(),
     ets:new(testcalls, [named_table]),
     ets:insert(testcalls, {hooks, 0}),
     ets:insert(testcalls, {handlers, 0}),
     Config;
+init_per_testcase(remove_user_skips_failed_rooms, Config) ->
+    meck:new(mod_muc_light_db_backend, [non_strict]),
+    meck:new(mod_muc_light_codec, [non_strict]),
+    meck:new(mod_muc_light_room, [passthrough]),
+    meck:expect(mod_muc_light_codec, encode, fun(_, _, _, _, _) -> ok end),
+    meck:expect(mod_muc_light_room, maybe_forget, fun(_, _, _, _) -> ok end),
+    Config;
 init_per_testcase(_, Config) ->
     Config.
 
+end_per_testcase(remove_user_skips_failed_rooms, Config) ->
+    meck:unload(),
+    Config;
 end_per_testcase(codec_calls, Config) ->
     mongoose_modules:stop(),
     mnesia:stop(),
@@ -106,6 +118,24 @@ rsm_disco_success(_Config) ->
 rsm_disco_item_not_found(_Config) ->
     ?assert(proper:quickcheck(prop_rsm_disco_item_not_found())).
 
+%% ----------------- Remove user ----------------------
+
+remove_user_skips_failed_rooms(_Config) ->
+    Alice = jid:make_bare(<<"alice">>, ?DOMAIN),
+    FailedRoom = {<<"failed">>, <<"muclight.", ?DOMAIN/binary>>},
+    EmptiedRoom = {<<"emptied">>, <<"muclight.", ?DOMAIN/binary>>},
+    AliceUS = jid:to_lus(Alice),
+    meck:expect(mod_muc_light_db_backend, remove_user,
+                fun(_, _, _) ->
+                        [{FailedRoom, {error, {bad_request, <<"Cannot remove the last owner">>}}},
+                         {EmptiedRoom, {ok, [{AliceUS, owner}], [], [{AliceUS, none}], <<"v1">>}}]
+                end),
+    Acc = mongoose_acc:new(#{location => ?LOCATION, host_type => ?DOMAIN,
+                             lserver => ?DOMAIN, element => undefined}),
+    {ok, Acc} = mod_muc_light:remove_user(Acc, #{jid => Alice}, #{host_type => ?DOMAIN}),
+    ?assert(meck:called(mod_muc_light_room, maybe_forget, ['_', EmptiedRoom, [], '_'])),
+    ?assertNot(meck:called(mod_muc_light_room, maybe_forget, ['_', FailedRoom, '_', '_'])).
+
 %% ----------------- Codecs ----------------------
 
 %% @doc This is a regression test for a bug that was fixed in #01506f5a
@@ -121,6 +151,7 @@ codec_calls(_Config) ->
                          fun ?MODULE:filter_room_packet_handler/3,
                          #{},
                          50),
+    gen_hook:reload_hooks(),
 
     % count_call/1 should've been called twice - by handler fun (for each affiliated user,
     % we have one) and by a filter_room_packet hook handler.
@@ -131,26 +162,22 @@ codec_calls(_Config) ->
                               element => undefined,
                               from_jid => jid:make_noprep(<<"a">>, <<"localhost">>, <<>>),
                               to_jid => jid:make_noprep(<<>>, <<"muc.localhost">>, <<>>) }),
-    mod_muc_light_codec_modern:encode({#msg{id = <<"ajdi">>}, AffUsers},
-                                      Sender, RoomJid, HandleFun, Acc),
+    mod_muc_light_codec:encode({#msg{id = <<"ajdi">>}, AffUsers},
+                               Sender, RoomJid, HandleFun, Acc),
     % 1 filter packet, sent 1 msg to 2 users
     check_count(1, 2),
-    mod_muc_light_codec_modern:encode({set, #affiliations{}, [], []},
-                                      Sender, RoomJid, HandleFun, Acc),
+    mod_muc_light_codec:encode({set, #affiliations{}, [], []},
+                               Sender, RoomJid, HandleFun, Acc),
     % 1 filter packet, sent 1 IQ response to Sender
     check_count(1, 1),
-    mod_muc_light_codec_modern:encode({set, #create{id = <<"ajdi">>, aff_users = AffUsers}, false},
-                                      Sender, RoomJid, HandleFun, Acc),
+    mod_muc_light_codec:encode({set, #create{id = <<"ajdi">>, aff_users = AffUsers}, false},
+                               Sender, RoomJid, HandleFun, Acc),
     % 1 filter, 1 IQ response to Sender, 1 notification to 2 users
     check_count(1, 3),
-    mod_muc_light_codec_modern:encode({set, #config{id = <<"ajdi">>}, AffUsers},
-        Sender, RoomJid, HandleFun, Acc),
+    mod_muc_light_codec:encode({set, #config{id = <<"ajdi">>}, AffUsers},
+                               Sender, RoomJid, HandleFun, Acc),
     % 1 filter, 1 IQ response to Sender, 1 notification to 2 users
     check_count(1, 3),
-    mod_muc_light_codec_legacy:encode({#msg{id = <<"ajdi">>}, AffUsers},
-        Sender, RoomJid, HandleFun, Acc),
-    % 1 filter, 1 msg to 2 users
-    check_count(1, 2),
     ok.
 
 filter_room_packet_handler(Acc, _Params, _Extra) ->
@@ -178,7 +205,9 @@ prop_aff_change_success() ->
                         % are there no owners or there is exactly one?
                         true = validate_owner(NewAffUsers0, false, WithOwner),
                         % changes list applied to old list should produce the same result
-                        {ok, NewAffUsers1, _, _, _} = mod_muc_light_utils:change_aff_users(host_type(), AffUsers, AffUsersChanged),
+                        ChangeRes = mod_muc_light_utils:change_aff_users(host_type(), AffUsers,
+                                                                         AffUsersChanged),
+                        {ok, NewAffUsers1, _, _, _} = ChangeRes,
                         NewAffUsers0 = NewAffUsers1,
                         true;
                     _ ->

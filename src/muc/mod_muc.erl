@@ -38,8 +38,10 @@
          start/2,
          stop/1,
          supported_features/0,
+         backend_opts/0,
          config_spec/0,
          instrumentation/1,
+         reported_module_options/2,
          process_room_affiliation/1,
          room_destroyed/4,
          store_room/4,
@@ -48,6 +50,8 @@
          create_instant_room/6,
          broadcast_service_message/2,
          can_use_nick/4,
+         set_nick/4,
+         unset_nick/3,
          room_jid_to_pid/1,
          get_vh_rooms/2,
          default_host/0]).
@@ -64,12 +68,13 @@
 -export([process_packet/5]).
 
 %% mongoose_instrument_probe callback
--export([probe/2]).
+-export([probe/3]).
 
 %% Hooks handlers
 -export([is_muc_room_owner/3,
          can_access_room/3,
          remove_domain/3,
+         remove_user/3,
          acc_room_affiliations/3,
          can_access_identity/3,
          disco_local_items/3,
@@ -126,6 +131,7 @@
                   from_jid := jid:jid(),
                   room_jid := jid:jid(),
                   affiliation := affiliation(),
+                  stable_stanza_id => pos_integer() | undefined,
                   role := role(),
                   timestamp := integer()
        }.
@@ -193,6 +199,10 @@ start_server(HostType, Opts) ->
 
 assert_server_running(HostType) ->
     true = is_pid(whereis(gen_mod:get_module_proc(HostType, ?PROCNAME))).
+
+-spec backend_opts() -> [gen_mod:opt_key()].
+backend_opts() ->
+    [backend, online_backend].
 
 -spec config_spec() -> mongoose_config_spec:config_section().
 config_spec() ->
@@ -278,6 +288,8 @@ defaults() ->
       <<"default_room">> => keys_as_atoms(default_room_opts())}.
 
 keys_as_atoms(Map) ->
+    %% Compile-time option keys; mod_muc_room is not yet loaded when config_spec/0 runs.
+    % safe-ignore binary_to_atom/1
     maps:from_list([{binary_to_atom(K), V} || {K, V} <- maps:to_list(Map)]).
 
 default_room_config_spec() ->
@@ -302,7 +314,6 @@ default_room_config_spec() ->
                  <<"anonymous">> => #option{type = boolean},
                  <<"max_users">> => #option{type = integer,
                                             validate = positive},
-                 <<"logging">> => #option{type = boolean},
                  <<"maygetmemberlist">> => #list{items = #option{type = atom,
                                                                  validate = non_empty}},
                  <<"affiliations">> => #list{items = default_room_affiliations_spec()},
@@ -333,7 +344,6 @@ default_room_opts() ->
       <<"password">> => X#config.password,
       <<"anonymous">> => X#config.anonymous,
       <<"max_users">> => X#config.max_users,
-      <<"logging">> => X#config.logging,
       <<"maygetmemberlist">> => X#config.maygetmemberlist,
       <<"affiliations">> => [],
       <<"subject">> => <<>>,
@@ -414,13 +424,13 @@ forget_room(HostType, MucHost, Name) ->
 %% For rooms
 -spec process_iq_disco_items(MucHost :: jid:server(), From :: jid:jid(),
         To :: jid:jid(), jlib:iq()) -> mongoose_acc:t().
-process_iq_disco_items(MucHost, From, To, #iq{lang = Lang} = IQ) ->
+process_iq_disco_items(MucHost, From, To, IQ) ->
     Rsm = jlib:rsm_decode(IQ),
     Res = IQ#iq{type = result,
                 sub_el = [#xmlel{name = <<"query">>,
                                  attrs = #{<<"xmlns">> => ?NS_DISCO_ITEMS},
-                                 children = iq_disco_items(MucHost, From, Lang, Rsm)}]},
-    ejabberd_router:route(To, From, jlib:iq_to_xml(Res)).
+                                 children = iq_disco_items(MucHost, From, Rsm)}]},
+    mongoose_router:route(mongoose_acc:new(To, From, jlib:iq_to_xml(Res), ?LOCATION)).
 
 -spec can_use_nick(host_type(), jid:server(), jid:jid(), nick()) -> boolean().
 can_use_nick(_HostType, _Host, _JID, <<>>) ->
@@ -446,7 +456,7 @@ get_nick(HostType, MucHost, From) ->
 -spec init({host_type(), map()}) -> {ok, state()}.
 init({HostType, Opts}) ->
     mod_muc_backend:init(HostType, Opts),
-    catch ets:new(muc_online_users, [bag, named_table, public, {keypos, 2}]),
+    try ets:new(muc_online_users, [bag, named_table, public, {keypos, 2}]) catch _:_ -> ok end,
     #{access := Access,
       access_create := AccessCreate,
       access_admin := AccessAdmin,
@@ -625,10 +635,9 @@ process_packet(Acc, From, To, El, #{state := State}) ->
             route_to_room(MucHost, Room, {From, To, Acc, El}, State),
             Acc;
         _ ->
-            Lang = exml_query:attr(El, <<"xml:lang">>, <<>>),
             ErrText = <<"Access denied by service policy">>,
-            ejabberd_router:route_error_reply(To, From, Acc,
-                                              mongoose_xmpp_errors:forbidden(Lang, ErrText))
+            {Acc1, Error} = jlib:make_error_reply(Acc, mongoose_xmpp_errors:forbidden(ErrText)),
+            mongoose_router:route(mongoose_acc:update(To, From, Error, Acc1))
     end.
 
 
@@ -655,7 +664,8 @@ route_to_online_room(Pid, {From, To, Acc, Packet}) ->
     {_, _, Nick} = jid:to_lower(To),
     ok = mod_muc_room:route(Pid, From, Nick, Acc, Packet).
 
--spec get_registered_room_or_route_error(muc_host(), room(), from_to_packet(), state()) -> {ok, pid()} | {route_error, binary()}.
+-spec get_registered_room_or_route_error(muc_host(), room(), from_to_packet(), state()) ->
+    {ok, pid()} | {route_error, binary()}.
 get_registered_room_or_route_error(MucHost, Room, {From, To, Acc, Packet}, State) ->
     case {Packet#xmlel.name, exml_query:attr(Packet, <<"type">>, <<>>)} of
         {<<"presence">>, <<>>} ->
@@ -689,20 +699,18 @@ get_registered_room_or_route_error_from_presence(MucHost, Room, From, To, Acc,
                                    host_type => HostType,
                                    room => Room, sub_host => MucHost,
                                    reason => Reason, acc => Acc}),
-                    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
-                    ErrText = <<"Service is temporary unavailable">>,
+                    ErrText = <<"Service is temporarily unavailable">>,
                     {Acc1, Err} = jlib:make_error_reply(
-                            Acc, Packet, mongoose_xmpp_errors:service_unavailable(Lang, ErrText)),
-                    ejabberd_router:route(To, From, Acc1, Err),
+                            Acc, Packet, mongoose_xmpp_errors:service_unavailable(ErrText)),
+                    mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1)),
                     {route_error, ErrText}
             end;
         {error, Reason} ->
-            Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
             Policy = iolist_to_binary(io_lib:format("~p", [Reason])),
             ErrText = <<"Room creation is denied by service policy: ", Policy/binary>>,
             {Acc1, Err} = jlib:make_error_reply(
-                    Acc, Packet, mongoose_xmpp_errors:not_allowed(Lang, ErrText)),
-            ejabberd_router:route(To, From, Acc1, Err),
+                    Acc, Packet, mongoose_xmpp_errors:not_allowed(ErrText)),
+            mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1)),
             {route_error, ErrText}
     end.
 
@@ -712,21 +720,19 @@ get_registered_room_or_route_error_from_packet(MucHost, Room, From, To, Acc, Pac
     ServerHost = make_server_host(To, State),
     case restore_room(HostType, MucHost, Room) of
         {error, room_not_found} ->
-            Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
             ErrText = <<"Conference room does not exist">>,
             {Acc1, Err} = jlib:make_error_reply(
-                    Acc, Packet, mongoose_xmpp_errors:item_not_found(Lang, ErrText)),
-            ejabberd_router:route(To, From, Acc1, Err),
+                    Acc, Packet, mongoose_xmpp_errors:item_not_found(ErrText)),
+            mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1)),
             {route_error, ErrText};
         {error, Reason} ->
             ?LOG_WARNING(#{what => muc_send_service_unavailable,
                            room => Room, host_type => HostType, sub_host => MucHost,
                            reason => Reason, acc => Acc}),
-            Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
-            ErrText = <<"Service is temporary unavailable">>,
+            ErrText = <<"Service is temporarily unavailable">>,
             {Acc1, Err} = jlib:make_error_reply(
-                    Acc, Packet, mongoose_xmpp_errors:service_unavailable(Lang, ErrText)),
-            ejabberd_router:route(To, From, Acc1, Err),
+                    Acc, Packet, mongoose_xmpp_errors:service_unavailable(ErrText)),
+            mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1)),
             {route_error, ErrText};
         {ok, Opts} ->
             ?LOG_DEBUG(#{what => muc_restore_room, room => Room, room_opts => Opts}),
@@ -752,7 +758,7 @@ route_by_nick(_Nick, {From, To, Acc, Packet}, _State) ->
             Acc;
         _ ->
             {Acc1, Err} = jlib:make_error_reply(Acc, Packet, mongoose_xmpp_errors:item_not_found()),
-            ejabberd_router:route(To, From, Acc1, Err)
+            mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1))
     end.
 
 -spec route_by_type(binary(), from_to_packet(), state()) -> ok | pid().
@@ -761,7 +767,7 @@ route_by_type(<<"iq">>, {From, To, Acc, Packet}, #muc_state{} = State) ->
     MucHost = To#jid.lserver,
     case jlib:iq_query_info(Packet) of
         #iq{type = get, xmlns = ?NS_DISCO_INFO = XMLNS, lang = Lang} = IQ ->
-            IdentityXML = mongoose_disco:identities_to_xml([identity(Lang)]),
+            IdentityXML = mongoose_disco:identities_to_xml([identity()]),
             FeatureXML =  mongoose_disco:get_muc_features(HostType, From, To, <<>>, Lang,
                                                           features()),
             InfoXML = mongoose_disco:get_info(HostType, ?MODULE, <<>>, Lang),
@@ -769,48 +775,47 @@ route_by_type(<<"iq">>, {From, To, Acc, Packet}, #muc_state{} = State) ->
                         sub_el = [#xmlel{name = <<"query">>,
                                          attrs = #{<<"xmlns">> => XMLNS},
                                          children = IdentityXML ++ FeatureXML ++ InfoXML}]},
-            ejabberd_router:route(To, From, jlib:iq_to_xml(Res));
+            mongoose_router:route(mongoose_acc:new(To, From, jlib:iq_to_xml(Res), ?LOCATION));
         #iq{type = get, xmlns = ?NS_DISCO_ITEMS} = IQ ->
             proc_lib:spawn(fun() -> process_iq_disco_items(MucHost, From, To, IQ) end);
-        #iq{type = get, xmlns = ?NS_REGISTER = XMLNS, lang = Lang} = IQ ->
-            Result = iq_get_register_info(HostType, MucHost, From, Lang),
+        #iq{type = get, xmlns = ?NS_REGISTER = XMLNS} = IQ ->
+            Result = iq_get_register_info(HostType, MucHost, From),
             Res = IQ#iq{type = result,
                         sub_el = [#xmlel{name = <<"query">>,
                                          attrs = #{<<"xmlns">> => XMLNS},
                                          children = Result}]},
-            ejabberd_router:route(To, From, jlib:iq_to_xml(Res));
+            mongoose_router:route(mongoose_acc:new(To, From, jlib:iq_to_xml(Res), ?LOCATION));
         #iq{type = set,
             xmlns = ?NS_REGISTER = XMLNS,
-            lang = Lang,
             sub_el = SubEl} = IQ ->
-            case process_iq_register_set(HostType, MucHost, From, SubEl, Lang) of
+            case process_iq_register_set(HostType, MucHost, From, SubEl) of
                 {result, IQRes} ->
                     Res = IQ#iq{type = result,
                                 sub_el = [#xmlel{name = <<"query">>,
                                                  attrs = #{<<"xmlns">> => XMLNS},
                                                  children = IQRes}]},
-                    ejabberd_router:route(To, From, jlib:iq_to_xml(Res));
+                    mongoose_router:route(mongoose_acc:new(To, From, jlib:iq_to_xml(Res), ?LOCATION));
                 {error, Error} ->
                     {Acc1, Err} = jlib:make_error_reply(Acc, Packet, Error),
-                    ejabberd_router:route(To, From, Acc1, Err)
+                    mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1))
             end;
-        #iq{type = get, xmlns = ?NS_VCARD = XMLNS, lang = Lang} = IQ ->
+        #iq{type = get, xmlns = ?NS_VCARD = XMLNS} = IQ ->
             Res = IQ#iq{type = result,
                         sub_el = [#xmlel{name = <<"vCard">>,
                                          attrs = #{<<"xmlns">> => XMLNS},
-                                         children = iq_get_vcard(Lang)}]},
-            ejabberd_router:route(To, From, jlib:iq_to_xml(Res));
+                                         children = iq_get_vcard()}]},
+            mongoose_router:route(mongoose_acc:new(To, From, jlib:iq_to_xml(Res), ?LOCATION));
         #iq{type = get, xmlns = ?NS_MUC_UNIQUE} = IQ ->
            Res = IQ#iq{type = result,
                        sub_el = [#xmlel{name = <<"unique">>,
                                         attrs = #{<<"xmlns">> => ?NS_MUC_UNIQUE},
                                         children = [iq_get_unique(From)]}]},
-           ejabberd_router:route(To, From, jlib:iq_to_xml(Res));
+           mongoose_router:route(mongoose_acc:new(To, From, jlib:iq_to_xml(Res), ?LOCATION));
         #iq{} ->
             ?LOG_INFO(#{what => muc_ignore_unknown_iq, acc => Acc}),
             {Acc1, Err} = jlib:make_error_reply(Acc, Packet,
-                mongoose_xmpp_errors:feature_not_implemented(<<"en">>, <<"From mod_muc">>)),
-            ejabberd_router:route(To, From, Acc1, Err);
+                mongoose_xmpp_errors:feature_not_implemented(<<"From mod_muc">>)),
+            mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1));
         Other ->
             ?LOG_INFO(#{what => muc_failed_to_parse_iq, acc => Acc, reason => Other}),
             ok
@@ -829,11 +834,10 @@ route_by_type(<<"message">>, {From, To, Acc, Packet},
                     Msg = exml_query:path(Packet, [{element, <<"body">>}, cdata], <<>>),
                     broadcast_service_message(MucHost, Msg);
                 _ ->
-                    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
                     ErrTxt = <<"Only service administrators are allowed to send service messages">>,
-                    Err = mongoose_xmpp_errors:forbidden(Lang, ErrTxt),
+                    Err = mongoose_xmpp_errors:forbidden(ErrTxt),
                     {Acc1, ErrorReply} = jlib:make_error_reply(Acc, Packet, Err),
-                    ejabberd_router:route(To, From, Acc1, ErrorReply)
+                    mongoose_router:route(mongoose_acc:update(To, From, ErrorReply, Acc1))
             end
     end;
 route_by_type(<<"presence">>, _Routed, _State) ->
@@ -920,39 +924,39 @@ find_room_pid(HostType, MucHost, Room) ->
 default_host() ->
     mongoose_subdomain_utils:make_subdomain_pattern(<<"conference.@HOST@">>).
 
-identity(Lang) ->
+identity() ->
     #{category => <<"conference">>,
       type => <<"text">>,
-      name => service_translations:do(Lang, <<"Chatrooms">>)}.
+      name => <<"Chatrooms">>}.
 
 features() ->
     [?NS_DISCO_INFO, ?NS_DISCO_ITEMS, ?NS_MUC, ?NS_MUC_UNIQUE, ?NS_REGISTER, ?NS_RSM, ?NS_VCARD, ?NS_CONFERENCE].
 
 %% Disco for rooms
--spec iq_disco_items(muc_host(), jid:jid(), ejabberd:lang(),
-                     Rsm :: none | jlib:rsm_in()) -> any().
-iq_disco_items(MucHost, From, Lang, none) ->
+-spec iq_disco_items(muc_host(), jid:jid(), Rsm :: none | jlib:rsm_in()) -> any().
+iq_disco_items(MucHost, From, none) ->
     AllRooms = get_vh_rooms(MucHost) ++ get_persistent_vh_rooms(MucHost),
     Rooms = lists:ukeysort(1, lists:map(fun record_to_simple/1, AllRooms)),
-    BareRooms = lists:filtermap(fun(Room) -> room_to_item(Room, MucHost, From, Lang) end, Rooms),
+    BareRooms = lists:filtermap(fun(Room) -> room_to_item(Room, MucHost, From) end, Rooms),
     lists:ukeysort(3, BareRooms);
-iq_disco_items(MucHost, From, Lang, Rsm) ->
+iq_disco_items(MucHost, From, Rsm) ->
     {Rooms, RsmO} = get_vh_rooms(MucHost, Rsm),
     RsmOut = jlib:rsm_encode(RsmO),
-    lists:filtermap(fun(Room) -> room_to_item(Room, MucHost, From, Lang) end, Rooms) ++ RsmOut.
+    lists:filtermap(fun(Room) -> room_to_item(Room, MucHost, From) end, Rooms) ++ RsmOut.
 
-room_to_item({{Name, _}, Pid}, MucHost, From, Lang) when is_pid(Pid) ->
-     case catch gen_fsm_compat:sync_send_all_state_event(
-                  Pid, {get_disco_item, From, Lang}, 100) of
-         {item, Desc} ->
-             {true,
-              #xmlel{name = <<"item">>,
-                     attrs = #{<<"jid">> => jid:to_binary({Name, MucHost, <<>>}),
-                               <<"name">> => Desc}}};
-         _ ->
+room_to_item({{Name, _}, Pid}, MucHost, From) when is_pid(Pid) ->
+     try
+         {item, Desc} = gen_fsm_compat:sync_send_all_state_event(
+                          Pid, {get_disco_item, From}, 100),
+         {true,
+          #xmlel{name = <<"item">>,
+                 attrs = #{<<"jid">> => jid:to_binary({Name, MucHost, <<>>}),
+                           <<"name">> => Desc}}}
+     catch
+         _:_ ->
              false
      end;
-room_to_item({{Name, _}, _}, MucHost, _, _) ->
+room_to_item({{Name, _}, _}, MucHost, _) ->
      {true,
      #xmlel{name = <<"item">>,
             attrs = #{<<"jid">> => jid:to_binary({Name, MucHost, <<>>}),
@@ -1036,28 +1040,24 @@ iq_get_unique(From) ->
     Raw = [From, erlang:unique_integer(), mongoose_bin:gen_from_crypto()],
     #xmlcdata{content = mongoose_bin:encode_crypto(term_to_binary(Raw))}.
 
--spec iq_get_register_info(host_type(), jid:server(),
-        jid:simple_jid() | jid:jid(), ejabberd:lang())
-            -> [exml:element(), ...].
-iq_get_register_info(HostType, MucHost, From, Lang) ->
+-spec iq_get_register_info(host_type(), jid:server(), jid:simple_jid() | jid:jid())
+    -> [exml:element(), ...].
+iq_get_register_info(HostType, MucHost, From) ->
     {Nick, Registered} =
-        case catch get_nick(HostType, MucHost, From) of
-            {'EXIT', _Reason} ->
-                {<<>>, []};
-            {error, _} ->
-                {<<>>, []};
-            {ok, N} ->
-                {N, [#xmlel{name = <<"registered">>}]}
+        try
+            {ok, N} = get_nick(HostType, MucHost, From),
+            {N, [#xmlel{name = <<"registered">>}]}
+        catch
+            _:_ ->
+                {<<>>, []}
         end,
-    ClientReqText = service_translations:do(
-                      Lang, <<"You need a client that supports x:data to register the nickname">>),
+    ClientReqText = <<"You need a client that supports x:data to register the nickname">>,
     ClientReqEl = #xmlel{name = <<"instructions">>,
                          children = [#xmlcdata{content = ClientReqText}]},
-    EnterNicknameText = service_translations:do(Lang, <<"Enter nickname you want to register">>),
-    TitleText = <<(service_translations:do(Lang, <<"Nickname Registration at ">>))/binary,
-                  MucHost/binary>>,
+    EnterNicknameText = <<"Enter nickname you want to register">>,
+    TitleText = <<"Nickname Registration at ", MucHost/binary>>,
     NickField = #{type => <<"text-single">>,
-                  label => service_translations:do(Lang, <<"Nickname">>),
+                  label => <<"Nickname">>,
                   var => <<"nick">>,
                   values => [Nick]},
     Registered ++ [ClientReqEl, mongoose_data_forms:form(#{title => TitleText,
@@ -1065,18 +1065,18 @@ iq_get_register_info(HostType, MucHost, From, Lang) ->
                                                            fields => [NickField]})].
 
 -spec iq_set_register_info(host_type(), jid:server(),
-        jid:simple_jid() | jid:jid(), nick(), ejabberd:lang())
+        jid:simple_jid() | jid:jid(), nick())
             -> {'error', exml:element()} | {'result', []}.
-iq_set_register_info(HostType, MucHost, From, Nick, Lang) ->
+iq_set_register_info(HostType, MucHost, From, Nick) ->
     case set_nick(HostType, MucHost, From, Nick) of
         ok ->
             {result, []};
         {error, conflict} ->
             ErrText = <<"That nickname is registered by another person">>,
-            {error, mongoose_xmpp_errors:conflict(Lang, ErrText)};
+            {error, mongoose_xmpp_errors:conflict(ErrText)};
         {error, should_not_be_empty} ->
             ErrText = <<"You must fill in field \"Nickname\" in the form">>,
-            {error, mongoose_xmpp_errors:not_acceptable(Lang, ErrText)};
+            {error, mongoose_xmpp_errors:not_acceptable(ErrText)};
         {error, ErrorReason} ->
             ?LOG_ERROR(#{what => muc_iq_set_register_info_failed,
                          host_type => HostType, sub_host => MucHost,
@@ -1085,10 +1085,9 @@ iq_set_register_info(HostType, MucHost, From, Nick, Lang) ->
             {error, mongoose_xmpp_errors:internal_server_error()}
     end.
 
--spec iq_set_unregister_info(host_type(), jid:server(),
-        jid:simple_jid() | jid:jid(), ejabberd:lang())
-            -> {'error', exml:element()} | {'result', []}.
-iq_set_unregister_info(HostType, MucHost, From, _Lang) ->
+-spec iq_set_unregister_info(host_type(), jid:server(), jid:simple_jid() | jid:jid())
+    -> {'error', exml:element()} | {'result', []}.
+iq_set_unregister_info(HostType, MucHost, From) ->
     case unset_nick(HostType, MucHost, From) of
         ok ->
             {result, []};
@@ -1099,45 +1098,42 @@ iq_set_unregister_info(HostType, MucHost, From, _Lang) ->
             {error, mongoose_xmpp_errors:internal_server_error()}
     end.
 
--spec process_iq_register_set(host_type(), jid:server(),
-                              jid:jid(), exml:element(), ejabberd:lang())
-            -> {'error', exml:element()} | {'result', []}.
-process_iq_register_set(HostType, MucHost, From, SubEl, Lang) ->
+-spec process_iq_register_set(host_type(), jid:server(), jid:jid(), exml:element())
+    -> {'error', exml:element()} | {'result', []}.
+process_iq_register_set(HostType, MucHost, From, SubEl) ->
     case exml_query:subelement(SubEl, <<"remove">>) of
         undefined ->
             case mongoose_data_forms:find_and_parse_form(SubEl) of
                 #{type := <<"cancel">>} ->
                     {result, []};
                 #{type := <<"submit">>, kvs := KVs} ->
-                    process_register(HostType, MucHost, From, Lang, KVs);
+                    process_register(HostType, MucHost, From, KVs);
                 {error, Msg} ->
-                    {error, mongoose_xmpp_errors:bad_request(Lang, Msg)};
+                    {error, mongoose_xmpp_errors:bad_request(Msg)};
                 _ ->
-                    {error, mongoose_xmpp_errors:bad_request(Lang, <<"Invalid form type">>)}
+                    {error, mongoose_xmpp_errors:bad_request(<<"Invalid form type">>)}
             end;
         _ ->
-            iq_set_unregister_info(HostType, MucHost, From, Lang)
+            iq_set_unregister_info(HostType, MucHost, From)
     end.
 
 -spec process_register(HostType :: host_type(), MucHost :: jid:server(),
-                       From :: jid:jid(), Lang :: ejabberd:lang(),
-                       KVs :: mongoose_data_forms:kv_map()) ->
+                       From :: jid:jid(), KVs :: mongoose_data_forms:kv_map()) ->
     {error, exml:element()} | {result, []}.
-process_register(HostType, MucHost, From, Lang, #{<<"nick">> := [Nick]}) ->
-    iq_set_register_info(HostType, MucHost, From, Nick, Lang);
-process_register(_HostType, _MucHost, _From, Lang, #{}) ->
+process_register(HostType, MucHost, From, #{<<"nick">> := [Nick]}) ->
+    iq_set_register_info(HostType, MucHost, From, Nick);
+process_register(_HostType, _MucHost, _From, #{}) ->
     ErrText = <<"You must fill in field \"Nickname\" in the form">>,
-    {error, mongoose_xmpp_errors:not_acceptable(Lang, ErrText)}.
+    {error, mongoose_xmpp_errors:not_acceptable(ErrText)}.
 
--spec iq_get_vcard(ejabberd:lang()) -> [exml:element(), ...].
-iq_get_vcard(Lang) ->
+-spec iq_get_vcard() -> [exml:element(), ...].
+iq_get_vcard() ->
     [#xmlel{name = <<"FN">>,
             children = [#xmlcdata{content = <<"ejabberd/mod_muc">>}]},
      #xmlel{name = <<"URL">>, children = [#xmlcdata{content = ?MONGOOSE_URI}]},
      #xmlel{name = <<"DESC">>,
             children = [#xmlcdata{content =
-                                  <<(service_translations:do(Lang, <<"ejabberd MUC module">>))/binary,
-                                    "\nCopyright (c) 2003-2011 ProcessOne">>}]}].
+                <<"ejabberd MUC module\nCopyright (c) 2003-2011 ProcessOne">>}]}].
 
 -spec broadcast_service_message(muc_host(), binary() | string()) -> ok.
 broadcast_service_message(MucHost, Msg) ->
@@ -1199,8 +1195,38 @@ can_access_room(_, #{room := Room, user := User}, _) ->
     Extra :: gen_hook:extra().
  remove_domain(Acc, #{domain := Domain}, #{host_type := HostType}) ->
     MUCHost = server_host_to_muc_host(HostType, Domain),
+    {ok, Rooms} = mod_muc_backend:get_rooms(HostType, MUCHost),
     mod_muc_backend:remove_domain(HostType, MUCHost, Domain),
+    Pids = lists:filtermap(fun(#muc_room{name_host = {N, _}}) ->
+                               case find_room_pid(HostType, MUCHost, N) of
+                                   {ok, Pid} -> {true, Pid};
+                                   _ -> false
+                               end
+                           end, Rooms),
+    lists:foreach(fun mod_muc_room:stop/1, Pids),
     {ok, Acc}.
+
+-spec remove_user(Acc, Params, Extra) -> {ok, Acc} when
+    Acc :: mongoose_acc:t(),
+    Params :: #{jid := jid:jid()},
+    Extra :: gen_hook:extra().
+remove_user(Acc, #{jid := #jid{luser = UserU, lserver = UserS}},
+            #{host_type := HostType}) ->
+    MUCHost = server_host_to_muc_host(HostType, UserS),
+    Res = mod_muc_backend:get_user_rooms(HostType, MUCHost, UserU, UserS),
+    {ok, Rooms} = Res,
+    Failures = lists:filtermap(fun(R) -> remove_user_from_online(R, UserU, UserS) end, Rooms),
+    lists:foreach(fun(R) -> remove_user_from_offline(HostType, R, UserU, UserS) end, Failures),
+    {ok, Acc}.
+
+remove_user_from_online(#muc_room{name_host = {Name, Host}} = Room, UserU, UserS) ->
+    case mod_muc_room:remove_user(#jid{luser = Name, lserver = Host}, UserU, UserS) of
+        ok -> false;
+        _ -> {true, Room}
+    end.
+
+remove_user_from_offline(HostType, #muc_room{name_host = {Name, Host}}, UserU, UserS) ->
+    mod_muc_backend:remove_user(HostType, Name, Host, UserU, UserS).
 
 -spec acc_room_affiliations(Acc, Params, Extra) -> {ok, Acc} when
     Acc :: mongoose_acc:t(),
@@ -1280,11 +1306,17 @@ count_rooms(Pid, Counts = #{online := Online, hibernated := Hibernated}) ->
 config_metrics(HostType) ->
     mongoose_module_metrics:opts_for_module(HostType, ?MODULE, [backend, online_backend]).
 
+-spec reported_module_options(mongooseim:host_type(), gen_mod:module_opts()) ->
+          [{gen_mod:opt_key(), gen_mod:opt_value()}].
+reported_module_options(_HostType, Opts) ->
+    [{Key, maps:get(Key, Opts)} || Key <- [backend, online_backend, db_pool], maps:is_key(Key, Opts)].
+
 -spec hooks(mongooseim:host_type()) -> gen_hook:hook_list().
 hooks(HostType) ->
     [{is_muc_room_owner, HostType, fun ?MODULE:is_muc_room_owner/3, #{}, 50},
      {can_access_room, HostType, fun ?MODULE:can_access_room/3, #{}, 50},
      {remove_domain, HostType, fun ?MODULE:remove_domain/3, #{}, 50},
+     {remove_user, HostType, fun ?MODULE:remove_user/3, #{}, 50},
      {acc_room_affiliations, HostType, fun ?MODULE:acc_room_affiliations/3, #{}, 50},
      {can_access_identity, HostType, fun ?MODULE:can_access_identity/3, #{}, 50},
      {disco_local_items, HostType, fun ?MODULE:disco_local_items/3, #{}, 250},
@@ -1301,9 +1333,9 @@ instrumentation(HostType) ->
      {mod_muc_rooms, #{host_type => HostType},
       #{probe => #{module => ?MODULE}, metrics => #{online => gauge, hibernated => gauge}}}].
 
--spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels()) ->
-          mongoose_instrument:measurements().
-probe(mod_muc_rooms, #{host_type := HostType}) ->
+-spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels(), mongoose_instrument:extra()) ->
+    mongoose_instrument:measurements().
+probe(mod_muc_rooms, #{host_type := HostType}, _Extra) ->
     count_rooms(HostType).
 
 subdomain_pattern(HostType) ->

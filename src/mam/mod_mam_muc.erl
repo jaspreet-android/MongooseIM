@@ -151,11 +151,12 @@ filter_room_packet(Packet, EventData, #{host_type := HostType}) ->
     ?LOG_DEBUG(#{what => mam_room_packet, text => <<"Incoming room packet">>,
                  packet => Packet, event_data => EventData}),
     IsArchivable = is_archivable_message(HostType, incoming, Packet),
+    StableID = maps:get(stable_stanza_id, EventData, undefined),
     case IsArchivable of
         true ->
             #{from_nick := FromNick, from_jid := FromJID, room_jid := RoomJID,
               role := Role, affiliation := Affiliation, timestamp := TS} = EventData,
-            {ok, archive_room_packet(HostType, Packet, FromNick, FromJID,
+            {ok, archive_room_packet(HostType, Packet, StableID, FromNick, FromJID,
                                      RoomJID, Role, Affiliation, TS)};
         false ->
             {ok, Packet}
@@ -163,11 +164,12 @@ filter_room_packet(Packet, EventData, #{host_type := HostType}) ->
 
 %% @doc Archive without validation.
 -spec archive_room_packet(HostType :: host_type(),
-                          Packet :: packet(), FromNick :: jid:user(),
+                          Packet :: packet(), StableID :: non_neg_integer(),
+                          FromNick :: jid:user(),
                           FromJID :: jid:jid(), RoomJID :: jid:jid(),
                           Role :: mod_muc:role(), Affiliation :: mod_muc:affiliation(),
                           TS :: integer()) -> packet().
-archive_room_packet(HostType, Packet, FromNick, FromJID = #jid{},
+archive_room_packet(HostType, Packet, StableID, FromNick, FromJID = #jid{},
                     RoomJID = #jid{}, Role, Affiliation, TS) ->
     ArcID = archive_id_int(HostType, RoomJID),
     %% Occupant JID <room@service/nick>
@@ -181,7 +183,10 @@ archive_room_packet(HostType, Packet, FromNick, FromJID = #jid{},
         end,
     case IsInteresting andalso IsMamMucEnabled of
         true ->
-            MessID = mod_mam_utils:generate_message_id(TS),
+            MessID = case StableID of
+                         undefined -> mod_mam_utils:generate_message_id(TS);
+                         I -> I
+                     end,
             Packet1 = mod_mam_utils:replace_x_user_element(FromJID, Role, Affiliation, Packet),
             OriginID = mod_mam_utils:get_origin_id(Packet),
             Params = #{message_id => MessID,
@@ -259,6 +264,7 @@ check_action_allowed(HostType, Acc, Domain, Action, MucAction, From, To) ->
 
 -spec action_to_muc_action(mam_iq:action()) -> atom().
 action_to_muc_action(Action) ->
+    % safe-ignore list_to_atom/1
     list_to_atom("muc_" ++ atom_to_list(Action)).
 
 -spec check_room_action_allowed_by_default(HostType :: host_type(),
@@ -292,9 +298,8 @@ is_room_owner(HostType, Acc, UserJid, RoomJid) ->
                               UserJid :: jid:jid(),
                               RoomJid :: jid:jid()) -> boolean().
 is_user_identity_hidden(HostType, UserJid, RoomJid) ->
-    case mongoose_hooks:can_access_identity(HostType, RoomJid, UserJid) of
-        CanAccess when is_boolean(CanAccess) -> not CanAccess
-    end.
+    CanAccess = mongoose_hooks:can_access_identity(HostType, RoomJid, UserJid),
+    not CanAccess.
 
 -spec can_access_room(HostType :: host_type(),
                       Acc :: mongoose_acc:t(),
@@ -607,19 +612,20 @@ handle_error_iq(Acc, _HostType, _To, _Action, IQ) ->
 return_error_iq(IQ, {Reason, {stacktrace, _Stacktrace}}) ->
     return_error_iq(IQ, Reason);
 return_error_iq(IQ, timeout) ->
-    {error, timeout, IQ#iq{type = error, sub_el = [mongoose_xmpp_errors:service_unavailable(<<"en">>, <<"Timeout in mod_mam_muc">>)]}};
+    ErrEl = mongoose_xmpp_errors:service_unavailable(<<"Timeout in mod_mam_muc">>),
+    {error, timeout, IQ#iq{type = error, sub_el = [ErrEl]}};
 return_error_iq(IQ, invalid_stanza_id) ->
-    Text = mongoose_xmpp_errors:not_acceptable(<<"en">>, <<"Invalid stanza ID provided">>),
+    Text = mongoose_xmpp_errors:not_acceptable(<<"Invalid stanza ID provided">>),
     {error, invalid_stanza_id, IQ#iq{type = error, sub_el = [Text]}};
 return_error_iq(IQ, item_not_found) ->
-    Text = mongoose_xmpp_errors:item_not_found(<<"en">>, <<"Message with specified ID is not found">>),
+    Text = mongoose_xmpp_errors:item_not_found(<<"Message with specified ID is not found">>),
     {error, item_not_found, IQ#iq{type = error, sub_el = [Text]}};
 return_error_iq(IQ, not_implemented) ->
-    {error, not_implemented, IQ#iq{type = error, sub_el = [mongoose_xmpp_errors:feature_not_implemented(<<"en">>, <<"From mod_mam_muc">>)]}};
+    ErrEl = mongoose_xmpp_errors:feature_not_implemented(<<"From mod_mam_muc">>),
+    {error, not_implemented, IQ#iq{type = error, sub_el = [ErrEl]}};
 return_error_iq(IQ, missing_with_jid) ->
-    Error =  mongoose_xmpp_errors:bad_request(<<"en">>,
-                               <<"Limited set of queries allowed in the conversation mode.",
-                                 "Missing with_jid filter">>),
+    Error =  mongoose_xmpp_errors:bad_request(<<"Limited set of queries allowed in the conversation mode.",
+        "Missing with_jid filter">>),
     {error, bad_request, IQ#iq{type = error, sub_el = [Error]}};
 return_error_iq(IQ, Reason) ->
     {error, Reason, IQ#iq{type = error, sub_el = [mongoose_xmpp_errors:internal_server_error()]}}.
@@ -627,14 +633,13 @@ return_error_iq(IQ, Reason) ->
 -spec return_action_not_allowed_error_iq(Reason :: binary(), jlib:iq()) -> jlib:iq().
 return_action_not_allowed_error_iq(Reason, IQ) ->
     ErrorEl = jlib:stanza_errort(<<"">>, <<"cancel">>, <<"not-allowed">>,
-                                 <<"en">>, <<"The action is not allowed. ", Reason/binary>>),
+                                 <<"The action is not allowed. ", Reason/binary>>),
     IQ#iq{type = error, sub_el = [ErrorEl]}.
 
 -spec return_max_delay_reached_error_iq(jlib:iq()) -> jlib:iq().
 return_max_delay_reached_error_iq(IQ) ->
     %% Message not found.
-    ErrorEl = mongoose_xmpp_errors:resource_constraint(
-                 <<"en">>, <<"The action is cancelled because of flooding.">>),
+    ErrorEl = mongoose_xmpp_errors:resource_constraint(<<"The action is cancelled because of flooding.">>),
     IQ#iq{type = error, sub_el = [ErrorEl]}.
 
 return_message_form_iq(HostType, IQ) ->

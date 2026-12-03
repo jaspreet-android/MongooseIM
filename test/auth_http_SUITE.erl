@@ -47,7 +47,8 @@ all_tests() ->
      get_password,
      does_user_exist,
      remove_user,
-     supported_sasl_mechanisms
+     supported_sasl_mechanisms,
+     unexpected_http_code
     ].
 
 cert_auth() ->
@@ -68,6 +69,7 @@ init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(jid),
     set_opts(Config),
     mim_ct_rest:start(?BASIC_AUTH, Config),
+    Config1 = async_helper:start(Config, mongoose_instrument, start_link, []),
     % Separate process needs to do this, because this one will terminate
     % so will supervisor and children and ETS tables
     mim_ct_rest:do(
@@ -81,7 +83,7 @@ init_per_suite(Config) ->
               mongoose_wpool_http:init(),
               ejabberd_auth_http:start(?HOST_TYPE)
       end),
-    Config.
+    Config1.
 
 pool_opts() ->
    #{scope => host_type,
@@ -91,8 +93,8 @@ pool_opts() ->
 end_per_suite(Config) ->
     ejabberd_auth_http:stop(?HOST_TYPE),
     ok = mim_ct_rest:stop(),
-    unset_opts(),
-    Config.
+    async_helper:stop_all(Config),
+    unset_opts().
 
 init_per_group(cert_auth, Config) ->
     Root = small_path_helper:repo_dir(Config),
@@ -217,6 +219,27 @@ supported_sasl_mechanisms(Config) ->
     [true, DigestSupported, false, true, true, true, true, true] =
         [ejabberd_auth_http:supports_sasl_module(?HOST_TYPE, Mod) || Mod <- Modules].
 
+unexpected_http_code(_Config) ->
+    lists:foreach(fun check_unexpected_http_code/1, [500, 502, 503, 504, 429]).
+
+check_unexpected_http_code(Code) ->
+    mim_ct_rest:fail(Code),
+    false = ejabberd_auth_http:get_password(?HOST_TYPE, <<"alice">>, ?DOMAIN),
+    mim_ct_rest:fail(Code),
+    <<>> = ejabberd_auth_http:get_password_s(?HOST_TYPE, <<"alice">>, ?DOMAIN),
+    mim_ct_rest:fail(Code),
+    false = ejabberd_auth_http:check_password(?HOST_TYPE, <<"alice">>, ?DOMAIN, <<"makota">>),
+    mim_ct_rest:fail(Code),
+    false = ejabberd_auth_http:does_user_exist(?HOST_TYPE, <<"alice">>, ?DOMAIN),
+    mim_ct_rest:fail(Code),
+    {error, not_allowed} = ejabberd_auth_http:set_password(?HOST_TYPE, <<"alice">>,
+                                                           ?DOMAIN, <<"makota">>),
+    mim_ct_rest:fail(Code),
+    {error, not_allowed} = ejabberd_auth_http:try_register(?HOST_TYPE, <<"alice">>,
+                                                           ?DOMAIN, <<"makota">>),
+    mim_ct_rest:fail(Code),
+    {error, not_allowed} = ejabberd_auth_http:remove_user(?HOST_TYPE, <<"alice">>, ?DOMAIN).
+
 cert_auth_fail(Config) ->
     Creds = creds_with_cert(Config, <<"cert_user">>),
     {error, not_authorized} = ejabberd_auth_http:authorize(Creds).
@@ -244,10 +267,13 @@ set_opts(Config) ->
                          _ -> scram
                      end,
     HttpOpts = #{basic_auth => ?BASIC_AUTH},
-    mongoose_config:set_opts(#{{auth, ?HOST_TYPE} => #{methods => [http],
-                                                       password => #{format => PasswordFormat,
-                                                                     scram_iterations => 10},
-                                                       http => HttpOpts}}).
+    mongoose_config:set_opts(#{
+        {auth, ?HOST_TYPE} => #{methods => [http],
+                                password => #{format => PasswordFormat,
+                                              scram_iterations => 10},
+                                http => HttpOpts},
+        instrumentation => config_parser_helper:default_config([instrumentation])
+    }).
 
 unset_opts() ->
     mongoose_config:erase_opts().

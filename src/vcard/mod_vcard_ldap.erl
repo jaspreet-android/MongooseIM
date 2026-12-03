@@ -36,7 +36,7 @@
          set_vcard/5,
          search/3,
          search_fields/2,
-         search_reported_fields/3]).
+         search_reported_fields/2]).
 
 -export([default_vcard_map/0,
          default_search_fields/0,
@@ -133,7 +133,8 @@ remove_user(_HostType, _LUser, _LServer) ->
     %% removing user = delete all user info
     ok.
 
--spec get_vcard(mongooseim:host_type(), jid:luser(), jid:lserver()) -> {ok, [exml:element()]}.
+-spec get_vcard(mongooseim:host_type(), jid:luser(), jid:lserver()) ->
+          {ok, [exml:element()]} | {error, exml:element()}.
 get_vcard(HostType, LUser, LServer) ->
     State = get_state(HostType, LServer),
     JID = jid:make_bare(LUser, LServer),
@@ -145,10 +146,10 @@ get_vcard(HostType, LUser, LServer) ->
                     VCard = ldap_attributes_to_vcard(Attributes, VCardMap, {LUser, LServer}),
                     {ok, VCard};
                 _ ->
-                    {ok, []}
+                    {error, mongoose_xmpp_errors:item_not_found()}
             end;
         _ ->
-            {ok, []}
+            {error, mongoose_xmpp_errors:item_not_found()}
     end.
 
 -spec set_vcard(mongooseim:host_type(), jid:luser(), jid:lserver(), exml:element(), mod_vcard:vcard_search()) ->
@@ -167,9 +168,9 @@ search_fields(HostType, LServer) ->
     State = get_state(HostType, LServer),
     State#state.search_fields.
 
--spec search_reported_fields(mongooseim:host_type(), jid:lserver(), binary()) ->
+-spec search_reported_fields(mongooseim:host_type(), jid:lserver()) ->
           [mongoose_data_forms:field()].
-search_reported_fields(HostType, LServer, Lang) ->
+search_reported_fields(HostType, LServer) ->
     State = get_state(HostType, LServer),
     SearchReported = State#state.search_reported,
     [?TLFIELD(<<"text-single">>, Name, Value) ||

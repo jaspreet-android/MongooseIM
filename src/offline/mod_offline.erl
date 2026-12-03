@@ -41,7 +41,8 @@
          pop_offline_messages/3,
          remove_user/3,
          remove_domain/3,
-         disco_features/3,
+         disco_local_features/3,
+         disco_sm_features/3,
          determine_amp_strategy/3,
          amp_failed_event/3,
          get_personal_data/3]).
@@ -85,7 +86,7 @@
 
 -export_type([msg/0]).
 
--type poppers() :: monitored_map:t({jid:luser(), jid:lserver()}, pid()).
+-type poppers() :: monitored_map:t().
 
 -record(state, {host_type :: mongooseim:host_type(),
                 access_max_user_messages :: atom(),
@@ -139,8 +140,8 @@ hooks(HostType) ->
         {remove_user, HostType, fun ?MODULE:remove_user/3, #{}, 50},
         {remove_domain, HostType, fun ?MODULE:remove_domain/3, #{}, 50},
         {anonymous_purge, HostType, fun ?MODULE:remove_user/3, #{}, 50},
-        {disco_sm_features, HostType, fun ?MODULE:disco_features/3, #{}, 50},
-        {disco_local_features, HostType, fun ?MODULE:disco_features/3, #{}, 50},
+        {disco_sm_features, HostType, fun ?MODULE:disco_sm_features/3, #{}, 50},
+        {disco_local_features, HostType, fun ?MODULE:disco_local_features/3, #{}, 50},
         {amp_determine_strategy, HostType, fun ?MODULE:determine_amp_strategy/3, #{}, 30},
         {failed_to_store_message, HostType, fun ?MODULE:amp_failed_event/3, #{}, 30},
         {get_personal_data, HostType, fun ?MODULE:get_personal_data/3, #{}, 50}
@@ -352,14 +353,14 @@ check_event_chatstates(Acc, From, To, Packet) ->
         {false, false, _} ->
             true;
         %% There a chatstates subelement and other stuff, but no x:event
-        {false, CEl, true} when CEl /= false ->
+        {false, _CEl, true} ->
             true;
         %% There was only a subelement: a chatstates
-        {false, CEl, false} when CEl /= false ->
+        {false, _CEl, false} ->
             %% Don't allow offline storage
             false;
         %% There was an x:event element, and maybe also other stuff
-        {El, _, _} when El /= false ->
+        {El, _, _} ->
             inspect_xevent(Acc, From, To, Packet, El)
     end.
 
@@ -370,7 +371,7 @@ inspect_xevent(Acc, From, To, Packet, XEvent) ->
                 undefined ->
                     true;
                 _ ->
-                    ejabberd_router:route(To, From, Acc, patch_offline_message(Packet)),
+                    mongoose_router:route(mongoose_acc:update(To, From, patch_offline_message(Packet), Acc)),
                     true
             end;
         _ ->
@@ -472,16 +473,30 @@ remove_domain(Acc, #{domain := Domain}, #{host_type := HostType}) ->
     mod_offline_backend:remove_domain(HostType, Domain),
     {ok, Acc}.
 
--spec disco_features(Acc, Params, Extra) -> {ok, Acc} when
+-spec disco_local_features(Acc, Params, Extra) -> {ok, Acc} when
     Acc :: mongoose_disco:feature_acc(),
     Params :: map(),
     Extra :: gen_hook:extra().
-disco_features(Acc = #{node := <<>>}, _Params, _Extra) ->
+disco_local_features(Acc, _Params, _Extra) ->
+    add_offline_disco_features(Acc).
+
+-spec disco_sm_features(Acc, Params, Extra) -> {ok, Acc} when
+    Acc :: mongoose_disco:feature_acc(),
+    Params :: mongoose_disco:sm_params(),
+    Extra :: gen_hook:extra().
+disco_sm_features(Acc, #{presence_subscribed := true}, _Extra) ->
+    add_offline_disco_features(Acc);
+disco_sm_features(Acc, _Params, _Extra) ->
+    {ok, Acc}.
+
+-spec add_offline_disco_features(Acc) -> {ok, Acc} when
+    Acc :: mongoose_disco:feature_acc().
+add_offline_disco_features(Acc = #{node := <<>>}) ->
     {ok, mongoose_disco:add_features([?NS_FEATURE_MSGOFFLINE], Acc)};
-disco_features(Acc = #{node := ?NS_FEATURE_MSGOFFLINE}, _Params, _Extra) ->
+add_offline_disco_features(Acc = #{node := ?NS_FEATURE_MSGOFFLINE}) ->
     %% override all lesser features...
     {ok, Acc#{result := []}};
-disco_features(Acc, _Params, _Extra) ->
+add_offline_disco_features(Acc) ->
     {ok, Acc}.
 
 -spec determine_amp_strategy(Acc, Params, Extra) -> {ok, Acc} when
@@ -564,17 +579,16 @@ discard_warn_sender(Msgs) ->
       fun({Acc, #offline_msg{from=From, to=To, packet=Packet}}) ->
               ErrText = <<"Your contact offline message queue is full."
                           " The message has been discarded.">>,
-              Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
               mod_amp:check_packet(Acc, offline_failed),
               {Acc1, Err} = jlib:make_error_reply(
-                      Acc, Packet, mongoose_xmpp_errors:resource_constraint(Lang, ErrText)),
-              ejabberd_router:route(To, From, Acc1, Err)
+                      Acc, Packet, mongoose_xmpp_errors:resource_constraint(ErrText)),
+              mongoose_router:route(mongoose_acc:update(To, From, Err, Acc1))
       end, Msgs).
 
-fallback_timestamp(HowManyDays, TS_MicroSeconds) ->
+fallback_timestamp(HowManyDays, TSMicroSeconds) ->
     HowManySeconds = HowManyDays * 86400,
     HowManyMicroSeconds = erlang:convert_time_unit(HowManySeconds, second, microsecond),
-    TS_MicroSeconds - HowManyMicroSeconds.
+    TSMicroSeconds - HowManyMicroSeconds.
 
 config_metrics(HostType) ->
     mongoose_module_metrics:opts_for_module(HostType, ?MODULE, [backend]).

@@ -9,12 +9,17 @@
 -author("bartlomiej.gorny@erlang-solutions.com").
 -include("mongoose.hrl").
 
+-behaviour(mongoose_instrument_probe).
+
 -record(mongoose_wpool, {
           name :: pool_name(),
           atom_name :: wpool:name(),
           strategy :: wpool:strategy(),
           call_timeout :: pos_integer()
          }).
+
+% mongoose_instrument_probe
+-export([probe/3]).
 
 %% API
 -export([ensure_started/0,
@@ -24,7 +29,8 @@
          call/2, call/3, call/4, call/5,
          send_request/2, send_request/3, send_request/4, send_request/5,
          cast/2, cast/3, cast/4, cast/5,
-         get_pool_settings/3, get_pools/0, stats/3]).
+         get_pool_settings/3, get_pools/0, stats/3,
+         workers_queue_len/1]).
 
 -export([start_sup_pool/3]).
 -export([start_configured_pools/0, start_configured_pools/1,
@@ -34,9 +40,9 @@
 -export([call_start_callback/2]).
 
 %% Mostly for tests
--export([expand_pools/3]).
+-export([expand_pools/3, instrumentation/3]).
 
--ignore_xref([call/2, cast/2, cast/3, expand_pools/3, get_worker/2,
+-ignore_xref([call/2, cast/2, cast/3, expand_pools/3, instrumentation/3, get_worker/2,
               send_request/2, send_request/3, send_request/4, send_request/5,
               is_configured/2, is_configured/1, is_configured/1, start/2, start/3,
               start/5, start_configured_pools/1, start_configured_pools/2, start_configured_pools/3,
@@ -149,7 +155,7 @@ start(PoolType, HostType, Tag, PoolOpts, ConnOpts) ->
     CallTimeout = proplists:get_value(call_timeout, Opts, 5000),
     %% If a callback doesn't explicitly blacklist a strategy, let's proceed.
     CallbackModule = make_callback_module_name(PoolType),
-    case catch CallbackModule:is_supported_strategy(Strategy) of
+    case (try CallbackModule:is_supported_strategy(Strategy) catch _:_ -> true end) of
         false ->
             error({strategy_not_supported, PoolType, HostType, Tag, Strategy});
         _ ->
@@ -328,6 +334,7 @@ stats(PoolType, HostType, Tag) ->
 make_pool_name(PoolType, HostType, Tag) when is_atom(HostType) ->
     make_pool_name(PoolType, atom_to_binary(HostType, utf8), Tag);
 make_pool_name(PoolType, HostType, Tag) when is_binary(HostType) ->
+    % safe-ignore binary_to_atom/2
     binary_to_atom(<<"mongoose_wpool$", (atom_to_binary(PoolType, utf8))/binary, $$,
                      HostType/binary, $$, (atom_to_binary(Tag, utf8))/binary>>, utf8).
 
@@ -355,6 +362,7 @@ call_callback(CallbackFun, PoolType, Args) ->
 -spec make_callback_module_name(pool_type()) -> module().
 make_callback_module_name(PoolType) ->
     Name = "mongoose_wpool_" ++ atom_to_list(PoolType),
+    % safe-ignore list_to_atom/1
     list_to_atom(Name).
 
 -spec get_host_type_specific_pools([mongooseim:host_type()]) -> [pool_map_in()].
@@ -416,7 +424,17 @@ instrumentation(PoolType, HostType, Tag) ->
             CallbackModule:instrumentation(HostType, Tag);
         false ->
             []
-    end.
+    end ++ default_instrumentation(PoolType, HostType, Tag).
+
+-spec default_instrumentation(pool_type(), host_type_or_global(), tag()) -> [mongoose_instrument:spec()].
+default_instrumentation(PoolType, global, Tag) ->
+    [{wpool_global_queue_lengths, #{pool_type => PoolType, pool_tag => Tag},
+      #{probe => #{module => ?MODULE},
+        metrics => #{total => gauge}}}];
+default_instrumentation(PoolType, HostType, Tag) ->
+    [{wpool_queue_lengths, #{host_type => HostType, pool_type => PoolType, pool_tag => Tag},
+      #{probe => #{module => ?MODULE},
+        metrics => #{total => gauge}}}].
 
 -spec best_worker_with_max_queue_len(wpool:name(), pos_integer()) -> atom().
 best_worker_with_max_queue_len(Name, MaxQueueLen) ->
@@ -427,3 +445,25 @@ best_worker_with_max_queue_len(Name, MaxQueueLen) ->
         _ ->
             Worker
     end.
+
+-spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels(), mongoose_instrument:extra()) ->
+    mongoose_instrument:measurements().
+probe(wpool_global_queue_lengths, #{pool_type := PoolType, pool_tag := PoolTag}, _Extra) ->
+    PoolName = make_pool_name(PoolType, global, PoolTag),
+    #{total => workers_queue_len(PoolName)};
+probe(wpool_queue_lengths, #{host_type := HostType, pool_type := PoolType, pool_tag := PoolTag}, _Extra) ->
+    PoolName = make_pool_name(PoolType, HostType, PoolTag),
+    #{total => workers_queue_len(PoolName)}.
+
+-spec workers_queue_len(wpool:name()) -> integer().
+workers_queue_len(PoolName) ->
+    Workers = wpool:get_workers(PoolName),
+    lists:sum(lists:map(fun worker_queue_len/1, Workers)).
+
+worker_queue_len(undefined) ->
+    0;
+worker_queue_len(Worker) when is_atom(Worker) ->
+    worker_queue_len(whereis(Worker));
+worker_queue_len(Pid) ->
+    {message_queue_len, Len} = erlang:process_info(Pid, message_queue_len),
+    Len.

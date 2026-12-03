@@ -9,8 +9,12 @@ execute(_Ctx, _Obj, <<"account">>, _Args) ->
     {ok, account};
 execute(_Ctx, _Obj, <<"domain">>, _Args) ->
     {ok, admin};
+execute(_Ctx, _Obj, <<"blocklist">>, _Args) ->
+    {ok, blocklist};
 execute(_Ctx, _Obj, <<"httpUpload">>, _Args) ->
     {ok, httpUpload};
+execute(_Ctx, _Obj, <<"externalServices">>, _Args) ->
+    {ok, externalServices};
 execute(_Ctx, _Obj, <<"inbox">>, _Args) ->
     {ok, inbox};
 execute(_Ctx, _Obj, <<"last">>, _Args) ->
@@ -23,6 +27,8 @@ execute(_Ctx, _Obj, <<"offline">>, _Args) ->
     {ok, offline};
 execute(_Ctx, _Obj, <<"private">>, _Args) ->
     {ok, private};
+execute(_Ctx, _Obj, <<"pep">>, _Args) ->
+    {ok, pep};
 execute(_Ctx, _Obj, <<"roster">>, _Args) ->
     {ok, roster};
 execute(_Ctx, _Obj, <<"session">>, _Args) ->
@@ -35,5 +41,7 @@ execute(_Ctx, _Obj, <<"token">>, _Args) ->
     {ok, token};
 execute(_Ctx, _Obj, <<"server">>, _Args) ->
     {ok, server};
+execute(_Ctx, _Obj, <<"broadcast">>, _Args) ->
+    {ok, broadcast};
 execute(_Ctx, _Obj, <<"mnesia">>, _Args) ->
     {ok, mnesia}.

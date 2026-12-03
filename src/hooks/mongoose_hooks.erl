@@ -16,12 +16,14 @@
          failed_to_store_message/1,
          filter_local_packet/1,
          filter_packet/1,
-         inbox_unread_count/3,
+         inbox_unread_count/2,
+         message_routed/2,
          extend_inbox_result/3,
          get_key/2,
          packet_to_component/3,
          presence_probe/5,
-         push_notifications/4,
+         get_user_status/2,
+         push_notifications/5,
          register_subhost/2,
          register_user/3,
          remove_user/3,
@@ -44,9 +46,8 @@
          sasl2_start/3,
          sasl2_success/4]).
 
--export([get_pep_recipients/2,
-         filter_pep_recipient/3,
-         c2s_stream_features/3,
+-export([c2s_stream_features/3,
+         c2s_debug_traffic/2,
          check_bl_c2s/1,
          forbidden_session/3,
          session_opening_allowed_for_user/2]).
@@ -115,11 +116,11 @@
          s2s_send_packet/4]).
 
 -export([disco_local_identity/1,
-         disco_sm_identity/1,
+         disco_sm_identity/2,
          disco_local_items/1,
-         disco_sm_items/1,
+         disco_sm_items/2,
          disco_local_features/1,
-         disco_sm_features/1,
+         disco_sm_features/2,
          disco_muc_features/1,
          disco_info/1]).
 
@@ -135,7 +136,7 @@
          room_packet/5,
          update_inbox_for_muc/2]).
 
--export([caps_recognised/4]).
+-export([caps_recognised/3]).
 
 -export([mod_global_distrib_known_recipient/4,
          mod_global_distrib_unknown_recipient/2]).
@@ -244,6 +245,19 @@ filter_local_packet(FilterAcc = {_From, _To, Acc, _Packet}) ->
     HostType = mongoose_acc:host_type(Acc),
     run_hook_for_host_type(filter_local_packet, HostType, FilterAcc, #{}).
 
+%%% @doc The `message_routed' hook is called after `ejabberd_sm' routes a message
+%%% to an existing local user. `UserStatus' is `{online, StatusMap}' when the message
+%%% was routed to at least one online session (i.e. with integer priority), and `offline' otherwise.
+%%% It is called before `offline_message' or `offline_groupchat_message'.
+-spec message_routed(UserStatus, Acc) -> Result when
+    UserStatus :: ejabberd_sm:user_status(),
+    Acc :: mongoose_acc:t(),
+    Result :: mongoose_acc:t().
+message_routed(UserStatus, Acc) ->
+    HostType = mongoose_acc:host_type(Acc),
+    Params = #{user_status => UserStatus},
+    run_hook_for_host_type(message_routed, HostType, Acc, Params).
+
 %%% @doc The `filter_packet' hook is called to filter out
 %%% stanzas routed with `mongoose_router_global'.
 -spec filter_packet(Acc) -> Result when
@@ -254,14 +268,14 @@ filter_packet(Acc) ->
 
 %%% @doc The `inbox_unread_count' hook is called to get the number
 %%% of unread messages in the inbox for a user.
--spec inbox_unread_count(LServer, Acc, User) -> Result when
-    LServer :: jid:lserver(),
+-spec inbox_unread_count(Acc, User) -> Result when
     Acc :: mongoose_acc:t(),
     User :: jid:jid(),
     Result :: mongoose_acc:t().
-inbox_unread_count(LServer, Acc, User) ->
+inbox_unread_count(Acc, User) ->
     Params = #{user => User},
-    run_hook_for_host_type(inbox_unread_count, LServer, Acc, Params).
+    HostType = mongoose_acc:host_type(Acc),
+    run_hook_for_host_type(inbox_unread_count, HostType, Acc, Params).
 
 -spec extend_inbox_result(mongoose_acc:t(), [mod_inbox:inbox_res()], jlib:iq()) ->
     [mod_inbox:inbox_res()].
@@ -299,19 +313,30 @@ presence_probe(HostType, Acc, From, To, Pid) ->
     Params = #{from => From, to => To, pid => Pid},
     run_hook_for_host_type(presence_probe, HostType, Acc, Params).
 
+%%% @doc The `get_user_status' hook is used to collect extra user status information
+%%% for online sessions selected for message routing.
+-spec get_user_status(HostType, Sessions) -> Result when
+    HostType :: mongooseim:host_type(),
+    Sessions :: [ejabberd_sm:session()],
+    Result :: map().
+get_user_status(HostType, Sessions) ->
+    Params = #{sessions => Sessions},
+    run_hook_for_host_type(get_user_status, HostType, #{}, Params).
+
 %%% @doc The `push_notifications' hook is called to push notifications.
--spec push_notifications(HostType, Acc, NotificationForms, Options) -> Result when
+-spec push_notifications(HostType, Acc, NotificationForms, Options, DisableFun) -> Result when
     HostType :: mongooseim:host_type(),
     Acc :: ok | mongoose_acc:t(),
     NotificationForms :: [#{binary() => binary()}],
     Options :: #{binary() => binary()},
+    DisableFun :: mod_event_pusher_push:disable_fun(),
     Result :: ok | {error, any()}.
-push_notifications(HostType, Acc, NotificationForms, Options) ->
-    Params = #{options => Options, notification_forms => NotificationForms},
+push_notifications(HostType, Acc, NotificationForms, Options, DisableFun) ->
+    Params = #{options => Options, notification_forms => NotificationForms, disable_fun => DisableFun},
     run_hook_for_host_type(push_notifications, HostType, Acc, Params).
 
 %%% @doc The `register_subhost' hook is called when a component
-%%% is registered for ejabberd_router or a subdomain is added to mongoose_subdomain_core.
+%%% is registered for mongoose_router or a subdomain is added to mongoose_subdomain_core.
 -spec register_subhost(LDomain, IsHidden) -> Result when
     LDomain :: binary(),
     IsHidden :: boolean(),
@@ -400,7 +425,7 @@ filter_unacknowledged_messages(HostType, Jid, Buffer) ->
     run_hook_for_host_type(filter_unacknowledged_messages, HostType, Buffer, #{jid => Jid}).
 
 %%% @doc The `unregister_subhost' hook is called when a component
-%%% is unregistered from ejabberd_router or a subdomain is removed from mongoose_subdomain_core.
+%%% is unregistered from mongoose_router or a subdomain is removed from mongoose_subdomain_core.
 -spec unregister_subhost(LDomain) -> Result when
     LDomain :: binary(),
     Result :: any().
@@ -452,25 +477,6 @@ xmpp_send_element(HostType, Acc, El) ->
     run_hook_for_host_type(xmpp_send_element, HostType, Acc, Params).
 
 %% C2S related hooks
-
--spec get_pep_recipients(C2SData, Feature) -> Result when
-    C2SData :: mongoose_c2s:data(),
-    Feature :: binary(),
-    Result :: [jid:simple_jid()].
-get_pep_recipients(C2SData, Feature) ->
-    Params = #{c2s_data => C2SData, feature => Feature},
-    HostType = mongoose_c2s:get_host_type(C2SData),
-    run_hook_for_host_type(get_pep_recipients, HostType, [], Params).
-
--spec filter_pep_recipient(C2SData, Feature, To) -> Result when
-    C2SData :: mongoose_c2s:data(),
-    Feature :: binary(),
-    To :: jid:jid(),
-    Result :: boolean().
-filter_pep_recipient(C2SData, Feature, To) ->
-    Params = #{c2s_data => C2SData, feature => Feature, to => To},
-    HostType = mongoose_c2s:get_host_type(C2SData),
-    run_hook_for_host_type(filter_pep_recipient, HostType, true, Params).
 
 -spec c2s_stream_features(HostType, Params, InitialFeatures) -> Result when
     HostType :: mongooseim:host_type(),
@@ -525,6 +531,12 @@ sasl2_start(HostType, Acc, Element) ->
     Result :: mongoose_acc:t().
 sasl2_success(HostType, Acc, Params, Creds) ->
     run_hook_for_host_type(sasl2_success, HostType, Acc, Params#{creds => Creds}).
+
+-spec c2s_debug_traffic(Acc, Arg) -> mongoose_acc:t() when
+    Acc :: mongoose_acc:t() | no_acc,
+    Arg :: service_traffic:traced_packet().
+c2s_debug_traffic(Acc, Arg) ->
+    run_global_hook(c2s_debug_traffic, Acc, #{arg => Arg}).
 
 -spec check_bl_c2s(IP) -> Result when
     IP ::  inet:ip_address(),
@@ -1191,9 +1203,10 @@ disco_local_identity(Acc = #{host_type := HostType}) ->
 
 %%% @doc `disco_sm_identity' hook is called to get the identity of the
 %%% client when a discovery IQ gets to session management.
--spec disco_sm_identity(mongoose_disco:identity_acc()) -> mongoose_disco:identity_acc().
-disco_sm_identity(Acc = #{host_type := HostType}) ->
-    run_hook_for_host_type(disco_sm_identity, HostType, Acc, #{}).
+-spec disco_sm_identity(mongoose_disco:identity_acc(), mongoose_disco:sm_params()) ->
+    mongoose_disco:identity_acc().
+disco_sm_identity(Acc = #{host_type := HostType}, Params) ->
+    run_hook_for_host_type(disco_sm_identity, HostType, Acc, Params).
 
 %%% @doc `disco_local_items' hook is called to extract items associated with the server.
 -spec disco_local_items(mongoose_disco:item_acc()) -> mongoose_disco:item_acc().
@@ -1202,9 +1215,10 @@ disco_local_items(Acc = #{host_type := HostType}) ->
 
 %%% @doc `disco_sm_items' hook is called to get the items associated
 %%% with the client when a discovery IQ gets to session management.
--spec disco_sm_items(mongoose_disco:item_acc()) -> mongoose_disco:item_acc().
-disco_sm_items(Acc = #{host_type := HostType}) ->
-    run_hook_for_host_type(disco_sm_items, HostType, Acc, #{}).
+-spec disco_sm_items(mongoose_disco:item_acc(), mongoose_disco:sm_params()) ->
+    mongoose_disco:item_acc().
+disco_sm_items(Acc = #{host_type := HostType}, Params) ->
+    run_hook_for_host_type(disco_sm_items, HostType, Acc, Params).
 
 %%% @doc `disco_local_features' hook is called to extract features
 %%% offered by the server.
@@ -1214,9 +1228,10 @@ disco_local_features(Acc = #{host_type := HostType}) ->
 
 %%% @doc `disco_sm_features' hook is called to get the features of the client
 %%% when a discovery IQ gets to session management.
--spec disco_sm_features(mongoose_disco:feature_acc()) -> mongoose_disco:feature_acc().
-disco_sm_features(Acc = #{host_type := HostType}) ->
-    run_hook_for_host_type(disco_sm_features, HostType, Acc, #{}).
+-spec disco_sm_features(mongoose_disco:feature_acc(), mongoose_disco:sm_params()) ->
+    mongoose_disco:feature_acc().
+disco_sm_features(Acc = #{host_type := HostType}, Params) ->
+    run_hook_for_host_type(disco_sm_features, HostType, Acc, Params).
 
 %%% @doc `disco_muc_features' hook is called to get the features
 %%% supported by the MUC (Light) service.
@@ -1344,14 +1359,13 @@ update_inbox_for_muc(HostType, Info) ->
 
 %% Caps related hooks
 
--spec caps_recognised(Acc, From, Pid, Features) -> Result when
+-spec caps_recognised(Acc, C2SData, Features) -> Result when
     Acc :: mongoose_acc:t(),
-    From :: jid:jid(),
-    Pid :: pid(),
-    Features :: unknown | list(),
+    C2SData :: mongoose_c2s:data(),
+    Features :: [mod_caps:feature()],
     Result :: mongoose_acc:t().
-caps_recognised(Acc, From, Pid, Features) ->
-    Params = #{from => From, pid => Pid, features => Features},
+caps_recognised(Acc, C2SData, Features) ->
+    Params = #{c2s_data => C2SData, features => Features},
     HostType = mongoose_acc:host_type(Acc),
     run_hook_for_host_type(caps_recognised, HostType, Acc, Params).
 

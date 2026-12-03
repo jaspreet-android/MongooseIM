@@ -5,36 +5,37 @@
 
 -ignore_xref([execute/4]).
 
+-import(mongoose_graphql_helper, [make_error/3]).
+
 execute(_Ctx, _Obj, <<"getMetrics">>, Args) ->
     Name = get_name(Args),
     mongoose_metrics_api:get_metrics(Name);
 execute(_Ctx, _Obj, <<"getMetricsAsDicts">>, Args) ->
     Name = get_name(Args),
-    Keys = get_keys2(Args),
+    Keys = get_metric_keys(Args),
     mongoose_metrics_api:get_metrics_as_dicts(Name, Keys);
 execute(_Ctx, _Obj, <<"getClusterMetricsAsDicts">>, Args) ->
     Name = get_name(Args),
-    Keys = get_keys2(Args),
+    Keys = get_metric_keys(Args),
     Nodes = get_nodes(Args),
-    mongoose_metrics_api:get_cluster_metrics_as_dicts(Name, Keys, Nodes).
+    {ok, Results} = mongoose_metrics_api:get_cluster_metrics_as_dicts(Name, Keys, Nodes),
+    {ok, lists:map(fun format_node_result/1, Results)}.
 
-%% get_keys is a BIF, so we have a name conflict
-get_keys2(Args) ->
-    Keys = get_list(<<"keys">>, Args),
-    lists:map(fun prepare_key/1, Keys).
+format_node_result({metric_get_failed, Node, Msg}) ->
+    make_error(metric_get_failed, Msg, #{node => Node});
+format_node_result(Result) ->
+    Result.
 
-prepare_key(X) when is_binary(X) ->
-    binary_to_atom(X);
-prepare_key(X) when is_integer(X) -> %% For percentiles
-    X.
+%% Internal
 
 get_name(Args) ->
-    Segments = get_list(<<"name">>, Args),
-    lists:map(fun binary_to_atom/1, Segments).
+    get_list(<<"name">>, Args).
+
+get_metric_keys(Args) ->
+    get_list(<<"keys">>, Args).
 
 get_nodes(Args) ->
-    Nodes = get_list(<<"nodes">>, Args),
-    lists:map(fun binary_to_atom/1, Nodes).
+    get_list(<<"nodes">>, Args).
 
 get_list(Key, Map) ->
     null_as_empty(maps:get(Key, Map, [])).

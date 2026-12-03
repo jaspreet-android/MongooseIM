@@ -69,7 +69,7 @@ options("miscellaneous") ->
       [config([listen, http],
               #{port => 5280,
                 handlers =>
-                    [config([listen, http, handlers, mod_websockets],
+                    [config([listen, http, handlers, mongoose_websocket_handler],
                             #{host => '_', path => "/ws-xmpp"}
                            )],
                 transport => #{num_acceptors => 10, max_connections => 1024}
@@ -114,7 +114,7 @@ options("modules") ->
      {hide_service_name, false},
      {host_types, []},
      {hosts, [<<"localhost">>, <<"dummy_host">>]},
-     {internal_databases, #{mnesia => #{}}},
+     {internal_databases, config([internal_databases], #{cets => #{}, mnesia => #{}})},
      {language, <<"en">>},
      {listen, []},
      {loglevel, warning},
@@ -190,9 +190,9 @@ options("mongooseim-pgsql") ->
        config([listen, http],
               #{port => 5280,
                 handlers =>
-                    [config([listen, http, handlers, mod_bosh],
+                    [config([listen, http, handlers, mongoose_bosh_handler],
                             #{host => '_', path => "/http-bind"}),
-                     config([listen, http, handlers, mod_websockets],
+                     config([listen, http, handlers, mongoose_websocket_handler],
                             #{host => '_', path => "/ws-xmpp"})
                     ],
                 transport => #{num_acceptors => 10, max_connections => 1024}
@@ -200,36 +200,13 @@ options("mongooseim-pgsql") ->
        config([listen, http],
               #{port => 5285,
                 handlers =>
-                    [config([listen, http, handlers, mod_bosh],
+                    [
+                     config([listen, http, handlers, mongoose_bosh_handler],
                             #{host => '_', path => "/http-bind"}),
-                     config([listen, http, handlers, mod_websockets],
+                     config([listen, http, handlers, mongoose_websocket_handler],
                             #{host => '_', path => "/ws-xmpp", max_stanza_size => 100,
-                              ping_rate => 120000, timeout => infinity}),
-                     config([listen, http, handlers, mongoose_admin_api],
-                            #{host => "localhost", path => "/api",
-                              username => <<"ala">>, password => <<"makotaipsa">>})
+                              ping_rate => 120000, timeout => infinity})
                     ],
-                transport => #{num_acceptors => 10, max_connections => 1024},
-                tls => #{certfile => "priv/cert.pem",
-                         keyfile => "priv/dc1.pem",
-                         password => "",
-                         verify_mode => none}
-               }),
-       config([listen, http],
-              #{ip_address => "127.0.0.1",
-                ip_tuple => {127, 0, 0, 1},
-                port => 8088,
-                transport => #{num_acceptors => 10, max_connections => 1024},
-                handlers =>
-                    [config([listen, http, handlers, mongoose_admin_api],
-                            #{host => "localhost", path => "/api"})]
-               }),
-       config([listen, http],
-              #{port => 8089,
-                handlers =>
-                    [config([listen, http, handlers, mongoose_client_api],
-                            #{host => '_', path => "/api"})],
-                protocol => #{compress => true},
                 transport => #{num_acceptors => 10, max_connections => 1024},
                 tls => #{certfile => "priv/cert.pem",
                          keyfile => "priv/dc1.pem",
@@ -263,7 +240,8 @@ options("mongooseim-pgsql") ->
      {registration_timeout, infinity},
      {routing_modules, mongoose_router:default_routing_modules()},
      {services,
-      #{service_mongoose_system_metrics =>
+      #{service_bosh => config([services, service_bosh], #{inactivity => 30, server_acks => true}),
+        service_mongoose_system_metrics =>
             #{initial_report => 300000,
               periodic_report => 10800000}}},
      {sm_backend, mnesia},
@@ -369,8 +347,10 @@ options("outgoing_pools") ->
                           tls => #{required => true,
                                    cacertfile => "priv/ca.pem",
                                    server_name_indication => #{enabled => false}}
-                         }
-          }
+                         }},
+          #{type => redis, scope => global, tag => default, opts => #{},
+           conn_opts => #{host => "redis.example.com", port => 6380, database => 2,
+                          username => "alice", password => "p1pp0"}}
         ])},
      {registration_timeout, 600},
      {routing_modules, mongoose_router:default_routing_modules()},
@@ -430,7 +410,7 @@ all_modules() ->
                                               #{enabled => false}),
                        host => {fqdn, <<"muc.example.com">>},
                        no_stanzaid_element => true}),
-      mod_caps => default_mod_config(mod_caps),
+      mod_caps => mod_config(mod_caps, #{iq_response_timeout => 10000, versions => [v2]}),
       mod_mam_cache_user => (default_config([modules, mod_mam, cache]))#{muc => true, pm => true},
       mod_offline => mod_config(mod_offline, #{backend => rdbms}),
       mod_ping =>
@@ -477,14 +457,17 @@ all_modules() ->
                                    })
                       }),
       mod_pubsub =>
-          mod_config(mod_pubsub, #{access_createnode => pubsub_createnode,
+          mod_config(mod_pubsub, #{backend => rdbms, iqdisc => no_queue,
+                                   max_items_per_node => 100}),
+      mod_pubsub_old =>
+          mod_config(mod_pubsub_old, #{access_createnode => pubsub_createnode,
                                    backend => rdbms,
                                    ignore_pep_from_offline => false,
                                    last_item_cache => mnesia,
                                    max_items_node => 1000,
                                    pep_mapping => #{<<"urn:xmpp:microblog:0">> => <<"mb">>},
                                    plugins => [<<"flat">>, <<"pep">>],
-                                   wpool => default_config([modules, mod_pubsub, wpool])}),
+                                   wpool => default_config([modules, mod_pubsub_old, wpool])}),
       mod_version => mod_config(mod_version, #{os_info => true}),
       mod_auth_token => #{backend => rdbms,
                           validity_period => #{access => #{unit => minutes, value => 13},
@@ -521,12 +504,6 @@ all_modules() ->
                        user_cache_validity => 1,
                        userdesc => <<"cn">>}),
       mod_mam_mnesia_prefs => #{muc => true},
-      mod_jingle_sip =>
-          mod_config(mod_jingle_sip, #{listen_port => 9998,
-                                       local_host => "localhost",
-                                       proxy_host => "proxy.com",
-                                       proxy_port => 9999,
-                                       sdp_origin => "127.0.0.1"}),
       mod_mam_rdbms_prefs => #{pm => true},
       mod_extdisco =>
           #{iqdisc => one_queue,
@@ -536,14 +513,11 @@ all_modules() ->
                         #{host => <<"stun2">>, password => <<"password">>,
                           port => 2222, transport => <<"tcp">>, type => stun,
                           username => <<"username">>},
+                        #{host => <<"192.168.0.1">>, type => turns,
+                          ttl => 3600, secret => <<"some secret">>},
                         #{host => <<"192.168.0.1">>, type => turn}]},
-      mod_csi => mod_config(mod_csi, #{buffer_max => 40}),
-      mod_muc_log =>
-          mod_config(mod_muc_log,
-                     #{access_log => muc,
-                       css_file => <<"path/to/css/file">>,
-                       outdir => "www/muc",
-                       top_link => {"/", "Home"}}),
+      mod_external_filter => mod_config(mod_external_filter, #{pool_tag => external_filter_http}),
+      mod_csi => mod_config(mod_csi, #{buffer => #{max_size => 40}}),
       mod_http_upload =>
           mod_config(
             mod_http_upload,
@@ -567,16 +541,16 @@ all_modules() ->
                                            {<<"roomname">>, <<"The Room">>, roomname, binary}],
                                       equal_occupants => true,
                                       host => {fqdn, <<"muclight.example.com">>},
-                                      legacy_mode => true,
                                       max_occupants => 50,
                                       rooms_in_rosters => true,
                                       rooms_per_page => 5,
                                       rooms_per_user => 10}),
       mod_push_service_mongoosepush =>
-          #{api_version => <<"v3">>,
-            max_http_connections => 100,
-            pool_name => mongoose_push_http},
+          mod_config(mod_push_service_mongoosepush,
+                     #{pool_name => mongoose_push_http,
+                       async_sender => #{flush_interval => 5000, batch_size => 100, pool_size => 32}}),
       mod_roster => mod_config(mod_roster, #{store_current_id => true, versioning => true}),
+      mod_stanzaid => default_mod_config(mod_stanzaid),
       mod_inbox => default_mod_config(mod_inbox),
       mod_mam =>
           mod_config(mod_mam,
@@ -599,9 +573,6 @@ all_modules() ->
                                                  welcome_message => {"Subject", "Body"}}),
       mod_mam_rdbms_arch =>
           mod_config(mod_mam_rdbms_arch, #{no_writer => true}),
-      mod_bosh =>
-          #{backend => mnesia, inactivity => 20, max_wait => infinity,
-            server_acks => true, max_pause => 120},
       mod_muc =>
           mod_config(mod_muc,
                      #{access => muc,
@@ -649,7 +620,19 @@ custom_mod_event_pusher_http() ->
 custom_mod_event_pusher_push() ->
     #{iqdisc => one_queue,
       backend => mnesia,
-      plugin_module => mod_event_pusher_push_plugin_defaults,
+      rules =>
+          [#{conditions => [#{hint => no_store}], action => skip},
+           #{conditions => [#{event => msg, body => non_empty, user_status => offline},
+                             #{event => msg, body => non_empty, user_status => online,
+                               client_state => inactive},
+                             #{event => unack_msg, body => non_empty}],
+             action => push, content => message},
+           #{conditions => [#{event => msg, body => absent, hint => store, jingle => true,
+                              user_status => offline},
+                             #{event => msg, body => absent, hint => store, jingle => true,
+                               user_status => online, client_state => inactive},
+                             #{event => unack_msg, body => absent, hint => store, jingle => true}],
+             action => push, content => jingle}],
       virtual_pubsub_hosts =>
           [{fqdn,<<"host1">>},{fqdn,<<"host2">>}],
       wpool => #{strategy => available_worker,
@@ -681,7 +664,6 @@ custom_mod_event_pusher_sns() ->
 pgsql_modules() ->
     #{mod_adhoc => default_mod_config(mod_adhoc),
       mod_amp => #{}, mod_blocking => default_mod_config(mod_blocking),
-      mod_bosh => default_mod_config(mod_bosh),
       mod_carboncopy => default_mod_config(mod_carboncopy),
       mod_disco => mod_config(mod_disco, #{users_can_see_hidden_services => false}),
       mod_last => mod_config(mod_last, #{backend => rdbms}),
@@ -711,7 +693,7 @@ extra_auth() ->
       http => #{basic_auth => "admin:admin"},
       external => #{instances => 1,
                     program => "/usr/bin/authenticator"},
-      jwt => #{algorithm => <<"RS256">>,
+      jwt => #{algorithm => rs256,
                secret => {value, <<"secret123">>},
                username_key => user},
       ldap => #{base => <<"ou=Users,dc=esl,dc=com">>,
@@ -828,15 +810,14 @@ default_pool_conn_opts(rabbit) ->
 default_pool_conn_opts(redis) ->
     #{host => "127.0.0.1",
       port => 6379,
-      database => 0,
-      password => ""};
+      database => 0};
 default_pool_conn_opts(rdbms) ->
     #{query_timeout => 5000, max_start_interval => 30};
 default_pool_conn_opts(_Type) ->
     #{}.
 
 mod_config(Module, ExtraOpts) ->
-    maps:merge(default_mod_config(Module), ExtraOpts).
+    config([modules, Module], ExtraOpts).
 
 %% Selects backend automatically depending on which databases are available
 mod_config_with_auto_backend(Module) ->
@@ -861,17 +842,12 @@ default_mod_config(mod_bind2) ->
     #{};
 default_mod_config(mod_blocking) ->
     #{backend => mnesia};
-default_mod_config(mod_bosh) ->
-    #{backend => mnesia, inactivity => 30, max_wait => infinity,
-      server_acks => false, max_pause => 120};
+default_mod_config(mod_broadcast) ->
+    #{backend => rdbms, lease_time => 600};
 default_mod_config(mod_cache_users) ->
     #{strategy => fifo, time_to_live => 480, number_of_segments => 3};
 default_mod_config(mod_caps) ->
-    #{backend => mnesia,
-      cache_size => 1000,
-      cache_life_time => timer:hours(24) div 1000};
-default_mod_config(mod_csi) ->
-    #{buffer_max => 20};
+    #{backend => cets, iq_response_timeout => 5000, versions => [v1, v2]};
 default_mod_config(mod_carboncopy) ->
     #{iqdisc => no_queue};
 default_mod_config(mod_disco) ->
@@ -879,6 +855,8 @@ default_mod_config(mod_disco) ->
       users_can_see_hidden_services => true, iqdisc => one_queue};
 default_mod_config(mod_extdisco) ->
     #{iqdisc => no_queue, service => []};
+default_mod_config(mod_external_filter) ->
+    #{};
 default_mod_config(mod_global_distrib) ->
     #{message_ttl => 4,
       hosts_refresh_interval => 3000,
@@ -907,9 +885,6 @@ default_mod_config(mod_inbox) ->
       reset_markers => [<<"displayed">>],
       iqdisc => no_queue,
       max_result_limit => infinity};
-default_mod_config(mod_jingle_sip) ->
-    #{proxy_host => "localhost", proxy_port => 5060, listen_port => 5600, local_host => "localhost",
-      sdp_origin => "127.0.0.1", transport => "udp", username_to_phone => [], backend => mnesia};
 default_mod_config(mod_keystore) ->
     #{ram_key_size => 2048, keys => #{}};
 default_mod_config(mod_last) ->
@@ -959,7 +934,6 @@ default_mod_config(mod_muc_light) ->
     #{backend => mnesia,
       host => {prefix, <<"muclight.">>},
       equal_occupants => false,
-      legacy_mode => false,
       rooms_per_user => infinity,
       blocking => true,
       all_can_configure => false,
@@ -968,18 +942,10 @@ default_mod_config(mod_muc_light) ->
       rooms_per_page => 10,
       rooms_in_rosters => false,
       allow_multiple_owners => false,
+      promote_on_last_owner_leave => true,
+      % NOTE: The config schema must be sorted by the first element
       config_schema => [{<<"roomname">>, <<"Untitled">>, roomname, binary},
                         {<<"subject">>, <<>>, subject, binary}]};
-default_mod_config(mod_muc_log) ->
-    #{outdir => "www/muc",
-      access_log => muc_admin,
-      dirtype => subdirs,
-      dirname => room_jid,
-      file_format => html,
-      css_file => false,
-      timezone => local,
-      top_link => {"/", "Home"},
-      spam_prevention => true};
 default_mod_config(mod_ping) ->
     #{send_pings => false,
       ping_interval => 60 * 1000,
@@ -998,13 +964,17 @@ default_mod_config(mod_privacy) ->
 default_mod_config(mod_private) ->
     #{iqdisc => one_queue, backend => rdbms};
 default_mod_config(mod_pubsub) ->
+    #{backend => rdbms,
+      default_node_config => #{access_model => presence, max_items => infinity},
+      iqdisc => no_queue, max_items_per_node => infinity};
+default_mod_config(mod_pubsub_old) ->
     #{iqdisc => one_queue, host => {prefix, <<"pubsub.">>}, backend => mnesia, access_createnode => all,
       max_items_node => 10, nodetree => nodetree_tree, ignore_pep_from_offline => true,
       last_item_cache => false, plugins => [<<"flat">>], pep_mapping => #{},
       default_node_config => [], item_publisher => false, sync_broadcast => false,
-      wpool => default_config([modules, mod_pubsub, wpool])};
+      wpool => default_config([modules, mod_pubsub_old, wpool])};
 default_mod_config(mod_push_service_mongoosepush) ->
-    #{pool_name => undefined, api_version => <<"v3">>, max_http_connections => 100};
+    #{pool_name => undefined, api_version => <<"v3">>};
 default_mod_config(mod_register) ->
     #{iqdisc => one_queue, access => all, registration_watchers => [],
       password_strength => 0, ip_access => []};
@@ -1024,6 +994,8 @@ default_mod_config(mod_smart_markers) ->
     #{keep_private => false,
       async_writer => #{pool_size => 2 * erlang:system_info(schedulers_online)},
       backend => rdbms, iqdisc => no_queue};
+default_mod_config(mod_stanzaid) ->
+    #{};
 default_mod_config(mod_stream_management) ->
     #{backend => mnesia,
       buffer => true,
@@ -1065,7 +1037,6 @@ default_room_opts() ->
       password => <<>>,
       anonymous => true,
       max_users => 200,
-      logging => false,
       maygetmemberlist => [],
       affiliations => [],
       subject => <<>>,
@@ -1119,30 +1090,26 @@ default_config([instrumentation, exometer, report, Name]) ->
             Common#{module => exometer_report_graphite,
                     port => 2003,
                     connect_timeout => 5000,
-                    api_key => ""}
+                    api_key => ""};
+        _ ->
+            Common
     end;
 default_config([instrumentation, _]) ->
     #{};
+default_config([internal_databases, cets]) ->
+    #{backend => rdbms, cluster_name => mongooseim};
 default_config([listen, http]) ->
     (common_listener_config())#{module => ejabberd_cowboy,
                                 transport => default_config([listen, http, transport]),
                                 protocol => default_config([listen, http, protocol]),
                                 handlers => [],
                                 connection_type => http};
-default_config([listen, http, handlers, mod_websockets]) ->
+default_config([listen, http, handlers, mongoose_websocket_handler]) ->
     #{timeout => 60000,
       max_stanza_size => infinity,
-      module => mod_websockets,
+      module => mongoose_websocket_handler,
       state_timeout => 5000,
       backwards_compatible_session => true};
-default_config([listen, http, handlers, mongoose_admin_api]) ->
-    #{handlers => [contacts, users, sessions, messages, stanzas, muc_light, muc,
-                   inbox, domain, metrics],
-      module => mongoose_admin_api};
-default_config([listen, http, handlers, mongoose_client_api]) ->
-    #{handlers => [sse, messages, contacts, rooms, rooms_config, rooms_users, rooms_messages],
-      docs => true,
-      module => mongoose_client_api};
 default_config([listen, http, handlers, mongoose_graphql_handler]) ->
     #{module => mongoose_graphql_handler,
       schema_endpoint => admin,
@@ -1155,26 +1122,28 @@ default_config([listen, http, transport]) ->
 default_config([listen, http, protocol]) ->
     #{compress => false};
 default_config([listen, http, tls]) ->
-    default_tls();
+    (default_tls())#{partial_chain => false};
 default_config([listen, c2s]) ->
     (common_xmpp_listener_config())#{module => mongoose_c2s_listener,
                                      backwards_compatible_session => true,
                                      access => all,
                                      connection_type => c2s};
 default_config([listen, c2s, tls]) ->
-    default_xmpp_tls();
+    (default_xmpp_tls())#{partial_chain => false};
 default_config([listen, s2s]) ->
     (common_xmpp_listener_config())#{module => mongoose_s2s_listener,
                                      connection_type => s2s};
 default_config([listen, s2s, tls]) ->
-    default_xmpp_tls();
+    (default_xmpp_tls())#{partial_chain => false};
 default_config([listen, component]) ->
     Extra = maps:merge(common_xmpp_listener_config(), extra_component_listener_config()),
     Extra#{module => mongoose_component_listener};
 default_config([listen, component, tls]) ->
-    default_xmpp_tls_tls();
+    (default_xmpp_tls_tls())#{partial_chain => false};
 default_config([modules, M]) ->
     default_mod_config(M);
+default_config([modules, mod_csi, buffer]) ->
+    #{max_size => 20};
 default_config([modules, mod_event_pusher, http]) ->
     #{handlers => []};
 default_config([modules, mod_event_pusher, push]) ->
@@ -1185,7 +1154,7 @@ default_config([modules, mod_event_pusher, push]) ->
       virtual_pubsub_hosts => []};
 default_config([modules, mod_event_pusher, push, wpool]) ->
     (default_wpool_opts())#{strategy := available_worker};
-default_config([modules, mod_pubsub, wpool]) ->
+default_config([modules, mod_pubsub_old, wpool]) ->
     default_wpool_opts();
 default_config([modules, mod_event_pusher, rabbit, presence_exchange]) ->
     #{name => <<"presence">>, type => <<"topic">>, durable => false};
@@ -1206,7 +1175,7 @@ default_config([modules, mod_global_distrib, connections]) ->
       endpoint_refresh_interval_when_empty => 3,
       disabled_gc_interval => 60};
 default_config([modules, mod_global_distrib, connections, tls]) ->
-    maps:merge(default_tls(), #{server_name_indication => default_sni()});
+    maps:merge(default_tls(), #{server_name_indication => default_sni(), partial_chain => false});
 default_config([modules, mod_global_distrib, redis]) ->
     #{pool => global_distrib,
       expire_after => 120,
@@ -1235,6 +1204,10 @@ default_config([modules, mod_mam, async_writer]) ->
 default_config([modules, mod_muc_light, cache_affs]) ->
     #{module => internal, strategy => fifo,
       time_to_live => 2, number_of_segments => 3};
+default_config([modules, mod_push_service_mongoosepush, async_sender]) ->
+    #{batch_size => 30,
+      flush_interval => 2000,
+      pool_size => 4 * erlang:system_info(schedulers_online)};
 default_config([modules, mod_stream_management, stale_h]) ->
     #{enabled => false,
       repeat_after => 1800,
@@ -1307,6 +1280,9 @@ default_config([outgoing_pools, _Type, _Tag, conn_opts, tls, server_name_indicat
 default_config([host_config, outgoing_pools | Path]) ->
     Default = default_config([outgoing_pools | Path]),
     maps:remove(scope, Default);
+default_config([services, service_bosh]) ->
+    #{backend => mnesia, inactivity => 30, max_wait => infinity,
+      server_acks => false, max_pause => 120};
 default_config([services, service_domain_db]) ->
     #{event_cleaning_interval => 1800,
       event_max_age => 7200,
@@ -1335,10 +1311,12 @@ default_config(Path) when is_list(Path) ->
     #{}.
 
 default_xmpp_tls() ->
-    (default_tls())#{mode => starttls}.
+    (default_tls())#{mode => starttls,
+                     keep_secrets => false}.
 
 default_xmpp_tls_tls() ->
-    (default_tls())#{mode => tls}.
+    (default_tls())#{mode => tls,
+                     keep_secrets => false}.
 
 default_tls() ->
     #{verify_mode => peer,
@@ -1374,4 +1352,4 @@ config(Path, Opts, deep) ->
                      end, Opts),
     config(Path, Opts1, shallow);
 config(Path, Opts, shallow) ->
-    maps:merge(default_config(Path), Opts).
+    #{K => V || K := V <- maps:merge(default_config(Path), Opts), V =/= '$remove'}.

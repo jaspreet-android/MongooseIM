@@ -10,7 +10,7 @@ Alternatively, check out our tutorial on [How to build MongooseIM from source co
 
 ## Packages
 
-Go to the [latest release](https://github.com/esl/MongooseIM/releases/latest) page and select the package compatible with your system version.
+Go to the [Downloads](https://trymongoose.im/downloads#packages) page and select the package compatible with your system version.
 The following sections describe the installation process for different operating systems.
 
 
@@ -38,31 +38,22 @@ The following sections describe the installation process for different operating
 
 ## Docker
 
-In order to install MongooseIM using Docker, simply run the following command:
+In order to install MongooseIM using Docker, please follow the instructions on our [Docker](https://trymongoose.im/downloads#docker). Once you've logged in to our Docker repository, you can simply run:
 
 ```bash
-docker pull erlangsolutions/mongooseim
+docker run docker.trymongoose.im/mongooseim
 ```
 
-This will download the latest release.
-You can use tags to download an exact version.
-
-We build Docker images for every release marked with a git tag, as well as for every Pull Request.
-You can see all of them on [DockerHub](https://hub.docker.com/r/erlangsolutions/mongooseim).
-In order to learn more about how the images are built, please visit the [source code repository](https://github.com/esl/mongooseim-docker).
+This will start the latest release of MongooseIM. If you need a specific version, you can use image tags to pull an exact release. We build Docker images for every tagged release, as well as for every Pull Request.
 
 The `mongooseimctl` command is available in `/usr/lib/mongooseim/bin/mongooseimctl` in the container.
 
 ## Helm
 
-You can easily install MongooseIM to a Kubernetes cluster with the help of our [Helm chart](https://artifacthub.io/packages/helm/mongoose/mongooseim), defined in the [source code repository](https://github.com/esl/MongooseHelm).
-After you have a Kubernetes cluster set up, simply run:
+You can easily install MongooseIM to a Kubernetes cluster with the help of our [Helm chart](https://trymongoose.im/downloads#helm).
 
-```bash
-helm repo add mongoose https://esl.github.io/MongooseHelm/
-```
+Once you’ve set up your Kubernetes cluster and added the MongooseIM repository (as described in the link above), simply run:
 
-to add our chart repository, and then:
 
 ```bash
 helm install my-mongooseim mongoose/mongooseim

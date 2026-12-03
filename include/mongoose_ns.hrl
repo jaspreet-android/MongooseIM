@@ -66,6 +66,7 @@
 -define(NS_MAM_GC_AVAILABLE,    <<"urn:xmpp:mam:2#groupchat-available">>).
 -define(NS_HTTP_UPLOAD_030,     <<"urn:xmpp:http:upload:0">>).
 -define(NS_PUSH,                <<"urn:xmpp:push:0">>). % Push Notifications v0.2.1
+-define(NS_PUSH_SUMMARY,        <<"urn:xmpp:push:summary">>).
 -define(NS_STANZAID,            <<"urn:xmpp:sid:0">>).
 -define(NS_RECEIPTS,            <<"urn:xmpp:receipts">>).
 
@@ -85,6 +86,7 @@
 -define(NS_TLS,                 <<"urn:ietf:params:xml:ns:xmpp-tls">>).
 -define(NS_SASL,                <<"urn:ietf:params:xml:ns:xmpp-sasl">>).
 -define(NS_SASL_2,              <<"urn:xmpp:sasl:2">>).
+-define(NS_SASL_CB,             <<"urn:xmpp:sasl-cb:0">>).
 -define(NS_SESSION,             <<"urn:ietf:params:xml:ns:xmpp-session">>).
 -define(NS_BIND,                <<"urn:ietf:params:xml:ns:xmpp-bind">>).
 -define(NS_BIND_2,              <<"urn:xmpp:bind:0">>).
@@ -95,7 +97,10 @@
 -define(NS_FEATURE_COMPRESS,    <<"http://jabber.org/features/compress">>).
 -define(NS_FEATURE_MSGOFFLINE,  <<"msgoffline">>).
 
+-define(NS_HASH_2,              <<"urn:xmpp:hashes:2">>).
+-define(NS_HASH_FUNCTION(Alg),  <<"urn:xmpp:hash-function-text-names:", Alg/binary>>).
 -define(NS_CAPS,                <<"http://jabber.org/protocol/caps">>).
+-define(NS_CAPS_2,              <<"urn:xmpp:caps">>).
 -define(NS_SHIM,                <<"http://jabber.org/protocol/shim">>).
 -define(NS_ADDRESS,             <<"http://jabber.org/protocol/address">>).
 
@@ -112,6 +117,7 @@
 -define(NS_RETRACT_TOMBSTONE,   <<"urn:xmpp:message-retract:0#tombstone">>).
 
 -define(JINGLE_NS, <<"urn:xmpp:jingle:1">>).
+-define(JINGLE_MSG_NS, <<"urn:xmpp:jingle-message:0">>).
 
 -define(NS_DATA_VALIDATE, <<"http://jabber.org/protocol/xdata-validate">>).
 

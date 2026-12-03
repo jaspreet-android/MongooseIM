@@ -66,7 +66,7 @@ clustering_two_tests() ->
 clustering_three_tests() ->
     [cluster_of_three,
      leave_the_three,
-     %remove_dead_from_cluster, % TODO: Breaks cover
+     remove_dead_from_cluster,
      remove_alive_from_cluster].
 
 %%--------------------------------------------------------------------
@@ -92,13 +92,13 @@ end_per_suite(Config) ->
     escalus:end_per_suite(Config).
 
 init_per_group(clustered, Config) ->
+    expect_cluster_errors(),
     Node2 = mim2(),
     Config1 = add_node_to_cluster(Node2, Config),
     case is_sm_distributed() of
         true ->
             instrument_helper:start([{system_dist_data, #{}}]),
-            Config2 = mongoose_helper:backup_and_set_config_option(
-                        Config1, [instrumentation, probe_interval], 1),
+            Config2 = instrument_helper:ensure_frequent_probes(Config1),
             restart(mongoose_system_probes),
             escalus:create_users(Config2, escalus:get_users([alice, clusterguy]));
         {false, Backend} ->
@@ -108,6 +108,7 @@ init_per_group(clustered, Config) ->
     end;
 
 init_per_group(Group, _Config) when Group == clustering_two orelse Group == clustering_three ->
+    expect_cluster_errors(),
     case is_sm_distributed() of
         true ->
             ok;
@@ -119,11 +120,16 @@ init_per_group(Group, _Config) when Group == clustering_two orelse Group == clus
 init_per_group(_GroupName, Config) ->
     escalus:create_users(Config).
 
+%% Every group joins and leaves the cluster, so CETS tasks waiting on RDBMS lose
+%% the process they monitor.
+expect_cluster_errors() ->
+    cth_error_report:expect({what, task_failed}).
+
 end_per_group(clustered, Config) ->
     escalus:delete_users(Config, escalus:get_users([alice, clusterguy])),
     Node2 = mim2(),
     remove_node_from_cluster(Node2, Config),
-    mongoose_helper:restore_config_option(Config, [instrumentation, probe_interval]),
+    instrument_helper:restore_probe_interval(Config),
     restart(mongoose_system_probes),
     instrument_helper:stop();
 
@@ -173,7 +179,7 @@ end_per_testcase(CaseName, Config) ->
 one_to_one_message(Config) ->
     %% Given Alice connected to node one and ClusterGuy connected to node two
     #{send_oct := InitialSendOct, recv_oct := InitialRecvOct}
-        = rpc(mim(), mongoose_system_probes, probe, [system_dist_data, #{}]),
+        = rpc(mim(), mongoose_system_probes, probe, [system_dist_data, #{}, #{}]),
     escalus:story(Config, [{alice, 1}, {clusterguy, 1}], fun(Alice, ClusterGuy) ->
         %% When Alice sends a message to ClusterGuy
         Msg1 = escalus_stanza:chat_to(ClusterGuy, <<"Hi!">>),
@@ -389,7 +395,7 @@ remove_dead_from_cluster(Config) ->
     ok = rpc(Node3#{timeout => Timeout}, mongoose_cluster, join, [Node1Nodename]),
     %% when
     distributed_helper:stop_node(Node3Nodename, Config),
-    {_, OpCode1} = mongooseimctl_interactive(Node1, "remove_from_cluster",
+    {_, OpCode1} = mongooseimctl_interactive(Node1Nodename, "remove_from_cluster",
                                              [atom_to_list(Node3Nodename)], "yes\n", Config),
     %% then
     ?eq(0, OpCode1),

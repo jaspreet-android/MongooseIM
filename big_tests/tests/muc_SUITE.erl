@@ -22,6 +22,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("exml/include/exml.hrl").
 -include("assert_received_match.hrl").
+-include_lib("jid/include/jid.hrl").
 
 -import(distributed_helper, [mim/0,
                              subhost_pattern/1,
@@ -33,7 +34,9 @@
          generate_rpc_jid/1,
          destroy_room/1,
          destroy_room/2,
+         get_member_list/2,
          stanza_muc_enter_room/2,
+         stanza_affiliation_list_request/2,
          stanza_to_room/2,
          stanza_to_room/3,
          room_address/1,
@@ -47,6 +50,7 @@
          change_nick_form_iq/1,
          set_nick/2,
          assert_room_event/2,
+         assert_room_events/3,
          wait_for_room_count/1,
          count_rooms/0
          ]).
@@ -55,12 +59,14 @@
 -import(mongoose_helper, [backup_and_set_config_option/3, restore_config_option/2]).
 -import(config_parser_helper, [config/2, default_mod_config/1]).
 
+-dialyzer({nowarn_function, pagination_index_out_of_range_below/1}).
+
 -define(PASSWORD, <<"pa5sw0rd">>).
 -define(SUBJECT, <<"subject">>).
 -define(WAIT_TIME, 1500).
 -define(WAIT_TIMEOUT, 10000).
 
--define(FAKEPID, fakepid).
+-define(FAKEPID, c:pid(0, 1, 1)).
 
 -define(NS_MUC_REQUEST, <<"http://jabber.org/protocol/muc#request">>).
 -define(NS_MUC_ROOMCONFIG, <<"http://jabber.org/protocol/muc#roomconfig">>).
@@ -82,7 +88,7 @@
 
 -record(rsm_out, {
         index :: non_neg_integer() | undefined,
-        count :: non_neg_integer(),
+        count :: non_neg_integer() | undefined,
         first :: binary() | undefined,
         last  :: binary() | undefined,
         items :: [#xmlel{}]
@@ -93,6 +99,7 @@
 %%--------------------------------------------------------------------
 
 all() -> [
+          acl_deny,
           {group, disco},
           {group, disco_with_mam},
           {group, disco_rsm},
@@ -101,6 +108,7 @@ all() -> [
           {group, admin},
           {group, admin_membersonly},
           {group, occupant},
+          {group, occupant_no_parallel},
           {group, owner},
           {group, owner_no_parallel},
           {group, room_management},
@@ -129,13 +137,19 @@ groups() ->
                                     deep_hibernation_metrics_are_updated,
                                     can_found_in_db_when_stopped
                                    ]},
+         {hibernation_failures, [], [hibernated_room_is_stopped_and_restored_by_presence_user_not_allowed,
+                                     hibernated_room_is_stopped_and_restoration_by_presence_fails
+         ]},
          {disco, [parallel], [
                               disco_service,
                               disco_features,
                               disco_rooms,
                               disco_info,
                               disco_items,
-                              disco_items_nonpublic
+                              disco_items_nonpublic,
+                              service_vcard,
+                              service_unique_room_id,
+                              service_unknown_iq_error
                              ]},
          {disco_with_mam, [parallel], [
                                        disco_features_with_mam,
@@ -150,6 +164,7 @@ groups() ->
                                   moderator_kick_with_reason,
                                   moderator_kick_unauthorized,
                                   moderator_voice,
+                                  visitor_is_not_allowed_to_send,
                                   moderator_voice_with_reason,
                                   moderator_voice_unauthorized,
                                   moderator_voice_list,
@@ -157,7 +172,9 @@ groups() ->
                                   moderator_voice_approval_errors,
                                   moderator_voice_forbidden,
                                   moderator_voice_not_occupant,
-                                  moderator_voice_nonick
+                                  moderator_voice_nonick,
+                                  voice_approval_with_invalid_role,
+                                  moderator_invite
                                  ]},
          {admin, [parallel], [
                               admin_ban,
@@ -171,6 +188,12 @@ groups() ->
                               admin_membership,
                               admin_membership_with_reason,
                               admin_member_list,
+                              admin_sets_reserved_nick,
+                              admin_unsets_reserved_nick,
+                              admin_sets_conflicting_reserved_nick,
+                              user_cannot_set_others_reserved_nick,
+                              admin_remove_user,
+                              admin_remove_user_from_offline_room,
                               admin_member_list_allowed,
                               admin_moderator,
                               admin_moderator_with_reason,
@@ -183,7 +206,8 @@ groups() ->
                                   admin_mo_revoke,
                                   admin_mo_invite,
                                   admin_mo_invite_with_reason,
-                                  admin_mo_invite_mere
+                                  admin_mo_invite_mere,
+                                  admin_mo_invite_allowed
                                  ]},
          {occupant, [parallel], [
                                  %nick registration in a room is not implemented and will not be tested
@@ -203,7 +227,6 @@ groups() ->
                                  multi_sessions_exit_session,
                                  multi_sessions_exit,
                                  deny_entry_with_multiple_sessions_disallowed,
-                                 enter_room_with_logging,
                                  deny_entry_user_limit_reached,
                                  send_history,
                                  history_since,
@@ -219,9 +242,15 @@ groups() ->
                                  subject,
                                  no_subject,
                                  send_to_all,
+                                 member_must_not_send_service_messages,
                                  send_and_receive_private_message_client_with_x_elem,
                                  send_and_receive_private_message_client_without_x_elem,
                                  send_private_groupchat,
+                                 route_chat_to_room,
+                                 route_error_message_to_room_from_occupant,
+                                 route_error_message_to_room_from_non_occupant,
+                                 route_unknown_message_type_to_room,
+                                 iq_reply_to_nick,
                                  change_nickname,
                                  deny_nickname_change_conflict,
                                  change_availability_status,
@@ -232,6 +261,9 @@ groups() ->
                                  exit_room_with_status,
                                  kicked_after_sending_malformed_presence
                                 ]},
+         {occupant_no_parallel, [], [
+                                     groupchat_traffic_rate_limit_exceeded
+                                    ]},
          {owner, [parallel], [
                               %% fails, see testcase
                               cant_enter_locked_room,
@@ -257,7 +289,6 @@ groups() ->
                               config_cancel,
                               configure,
                               configure_errors,
-                              configure_logging,
                               %% fails, see testcase
                               configure_anonymous,
                               cancel_iq_sent_to_locked_room_destroys_it,
@@ -314,7 +345,7 @@ rsm_cases() ->
        pagination_after_index_all,
        pagination_after_index_all_and_more,
        pagination_index_out_of_range_above,
-       pagination_index_out_of_range_bellow,
+       pagination_index_out_of_range_below,
        pagination_index_out_of_range_closest,
        pagination_at_index].
 
@@ -334,9 +365,9 @@ init_per_suite(Config) ->
     instrument_helper:start(instrument_helper:declared_events(mod_muc)),
     Config2 = escalus:init_per_suite(Config),
     Config3 = dynamic_modules:save_modules(host_type(), Config2),
-    Config4 = backup_and_set_config_option(Config3, [instrumentation, probe_interval], 1),
+    Config4 = instrument_helper:ensure_frequent_probes(Config3),
     dynamic_modules:restart(host_type(), mod_disco, default_mod_config(mod_disco)),
-    muc_helper:load_muc(),
+    muc_helper:load_muc(domain_helper:host_type(), #{}),
     mongoose_helper:ensure_muc_clean(),
     Config4.
 
@@ -345,7 +376,7 @@ end_per_suite(Config) ->
     mongoose_helper:ensure_muc_clean(),
     muc_helper:unload_muc(),
     dynamic_modules:restore_modules(Config),
-    restore_config_option(Config, [instrumentation, probe_interval]),
+    instrument_helper:restore_probe_interval(Config),
     escalus:end_per_suite(Config),
     instrument_helper:stop().
 
@@ -396,9 +427,14 @@ init_per_group(G, Config) when G =:= http_auth_no_server;
         _ -> ok
     end,
     ConfigWithModules = dynamic_modules:save_modules(host_type(), Config),
-    dynamic_modules:ensure_modules(host_type(), required_modules(http_auth)),
+    muc_helper:load_muc(host_type(), #{http_auth_pool => muc_http_auth_test,
+                                       default_room => #{password_protected => true}}),
     ConfigWithModules;
 init_per_group(hibernation, Config) ->
+    Config1 = dynamic_modules:save_modules(host_type(), Config),
+    setup_mam(mam_helper:backend()),
+    Config1;
+init_per_group(hibernation_failures, Config) ->
     Config1 = dynamic_modules:save_modules(host_type(), Config),
     setup_mam(mam_helper:backend()),
     Config1;
@@ -410,18 +446,6 @@ init_per_group(register_over_s2s, Config) ->
     escalus:create_users(Config2, Users);
 init_per_group(_GroupName, Config) ->
     escalus:create_users(Config, escalus:get_users([alice, bob, kate])).
-
-required_modules(http_auth) ->
-    #{mod_muc := OrigOpts} = dynamic_modules:get_current_modules(host_type()),
-    #{default_room := DefRoomOpts} = OrigOpts,
-    Opts = OrigOpts#{http_auth_pool => muc_http_auth_test,
-                     default_room => DefRoomOpts#{password_protected => true}},
-    [{mod_muc, Opts}];
-required_modules(persistent_by_default) ->
-    #{mod_muc := OrigOpts} = dynamic_modules:get_current_modules(host_type()),
-    #{default_room := DefRoomOpts} = OrigOpts,
-    Opts = OrigOpts#{default_room => DefRoomOpts#{persistent => true}},
-    [{mod_muc, Opts}].
 
 handle_http_auth(Req) ->
     Qs = cowboy_req:parse_qs(Req),
@@ -463,6 +487,8 @@ end_per_group(G, Config) when G =:= http_auth_no_server;
     ejabberd_node_utils:call_fun(mongoose_wpool, stop, [http, global, muc_http_auth_test]),
     dynamic_modules:restore_modules(Config);
 end_per_group(hibernation, Config) ->
+    dynamic_modules:restore_modules(Config);
+end_per_group(hibernation_failures, Config) ->
     dynamic_modules:restore_modules(Config);
 end_per_group(register_over_s2s, Config) ->
     s2s_helper:end_s2s(Config),
@@ -526,7 +552,11 @@ init_per_testcase(CaseName = room_creation_not_allowed, Config) ->
     escalus:init_per_testcase(CaseName, Config1);
 init_per_testcase(CaseName = create_instant_persistent_room, Config) ->
     ConfigWithModules = dynamic_modules:save_modules(host_type(), Config),
-    dynamic_modules:ensure_modules(host_type(), required_modules(persistent_by_default)),
+    muc_helper:load_muc(host_type(), #{default_room => #{persistent => true}}),
+    escalus:init_per_testcase(CaseName, ConfigWithModules);
+init_per_testcase(CaseName = groupchat_traffic_rate_limit_exceeded, Config) ->
+    ConfigWithModules = dynamic_modules:save_modules(host_type(), Config),
+    muc_helper:load_muc(host_type(), #{min_message_interval => 5}),
     escalus:init_per_testcase(CaseName, ConfigWithModules);
 init_per_testcase(CaseName, Config) ->
     escalus:init_per_testcase(CaseName, Config).
@@ -549,10 +579,11 @@ unload_meck() ->
 
 %% Meck will register a fake room right before a 'real' room is started
 meck_room_start() ->
-    rpc(mim(), meck, expect, [mod_muc_room, init, fun ?MODULE:meck_init/1]).
+    RoomPid = ?FAKEPID,
+    rpc(mim(), meck, expect, [mod_muc_room, init, fun(A) -> meck_init(A, RoomPid) end]).
 
-meck_init(#{muc_host := Host, host_type := HostType, room_name := Room} = Args) ->
-    mod_muc:register_room(HostType, Host, Room, ?FAKEPID),
+meck_init(#{muc_host := Host, host_type := HostType, room_name := Room} = Args, RoomPid) ->
+    mod_muc:register_room(HostType, Host, Room, RoomPid),
     meck:passthrough([Args]).
 
 %% Meck will forward all calls to route to the test case instead
@@ -595,6 +626,18 @@ end_per_testcase(CaseName = room_creation_not_allowed, Config) ->
     escalus:end_per_testcase(CaseName, Config);
 end_per_testcase(CaseName = create_instant_persistent_room, Config) ->
     dynamic_modules:restore_modules(Config),
+    escalus:end_per_testcase(CaseName, Config);
+end_per_testcase(CaseName = groupchat_traffic_rate_limit_exceeded, Config) ->
+    dynamic_modules:restore_modules(Config),
+    escalus:end_per_testcase(CaseName, Config);
+end_per_testcase(CaseName = acl_deny, Config) ->
+    unload_meck(),
+    escalus:end_per_testcase(CaseName, Config);
+end_per_testcase(CaseName = hibernated_room_is_stopped_and_restored_by_presence_user_not_allowed, Config) ->
+    unload_meck(),
+    escalus:end_per_testcase(CaseName, Config);
+end_per_testcase(CaseName = hibernated_room_is_stopped_and_restoration_by_presence_fails, Config) ->
+    unload_meck(),
     escalus:end_per_testcase(CaseName, Config);
 end_per_testcase(CaseName, Config) ->
     escalus:end_per_testcase(CaseName, Config).
@@ -801,6 +844,31 @@ moderator_voice(ConfigIn) ->
 
         %% Bob should receive his new presence
         escalus:assert(Pred2, escalus:wait_for_stanza(Bob))
+    end).
+
+visitor_is_not_allowed_to_send(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, moderator_room_opts(), UserSpecs, fun(Config, Alice, Bob) ->
+        %% Alice joins room
+        escalus:send(Alice, stanza_muc_enter_room(?config(room, Config), <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+        %% Bob joins room
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 3),
+        %% Skip Bob's presence
+        escalus:wait_for_stanza(Alice),
+        %% Alice makes Bob a visitor
+        escalus:send(Alice, stanza_set_roles(?config(room,Config),
+                                             [{<<"bob">>,<<"visitor">>}])),
+        Msg = <<"chat message">>,
+        Id = <<"MyID">>,
+        Stanza = escalus_stanza:set_id(
+            escalus_stanza:groupchat_to(room_address(?config(room, Config)), Msg), Id),
+        escalus:send(Bob, Stanza),
+        Res = escalus:wait_for_stanza(Bob),
+        ?assertEqual(<<"error">>, exml_query:attr(Res, <<"type">>)),
+        ?assertEqual(<<"403">>, exml_query:path(Res, [{element, <<"error">>}, {attr, <<"code">>}])),
+        ok
     end).
 
 moderator_voice_with_reason(ConfigIn) ->
@@ -1083,6 +1151,69 @@ moderator_voice_nonick(ConfigIn) ->
             Error)
 
     end).
+
+voice_approval_with_invalid_role(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, moderator_room_opts(), UserSpecs, fun(Config, Alice, Bob) ->
+        %% Alice joins room as moderator (owner)
+        escalus:send(Alice, stanza_muc_enter_room(?config(room, Config), <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+        %% Bob joins room as visitor (moderated, members_by_default=false)
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 3),
+        %% Skip Bob's presence notification to Alice
+        escalus:wait_for_stanza(Alice),
+
+        %% Bob sends a voice request form
+        escalus:send(Bob, stanza_voice_request_form(?config(room, Config))),
+        VoiceRequest = escalus:wait_for_stanza(Alice),
+        true = is_message_form(VoiceRequest),
+
+        %% Alice approves with an invalid role value ("bogus-role") and allow=true
+        Fields = [#{var => <<"muc#role">>, values => [<<"bogus-role">>], type => <<"list-single">>},
+                  #{var => <<"muc#jid">>, values => [escalus_utils:get_short_jid(Bob)], type => <<"jid-single">>},
+                  #{var => <<"muc#roomnick">>, values => [<<"bob">>], type => <<"text-single">>},
+                  #{var => <<"muc#request_allow">>, values => [<<"true">>], type => <<"boolean">>}],
+        BadApproval = stanza_message_to_room(?config(room, Config),
+                          [form_helper:form(#{fields => Fields, ns => ?NS_MUC_REQUEST})]),
+        escalus:send(Alice, BadApproval),
+
+        %% Alice receives an error reply
+        ApprovalErr = escalus:wait_for_stanza(Alice),
+        escalus:assert(is_error, [<<"modify">>, <<"bad-request">>], ApprovalErr),
+
+        %% Bob receives no role-change presence (was not promoted)
+        escalus_assert:has_no_stanzas(Bob)
+    end).
+
+%%  A moderator may always invite, even with allow_user_invites disabled
+moderator_invite(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}, {kate, 1}],
+    story_with_room(ConfigIn, moderator_room_opts(), UserSpecs, fun(Config, Alice, Bob, Kate) ->
+        Room = ?config(room, Config),
+        %% Alice joins room
+        escalus:send(Alice, stanza_muc_enter_room(Room, <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+        %% Bob joins room as a visitor
+        escalus:send(Bob, stanza_muc_enter_room(Room, <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 3),
+        %% Skip Bob's presence
+        escalus:wait_for_stanza(Alice),
+
+        %% Alice grants Bob the moderator role
+        escalus:send(Alice, stanza_set_roles(Room, [{<<"bob">>, <<"moderator">>}])),
+        %% Skip Bob's new presence
+        escalus:wait_for_stanza(Bob),
+
+        %% Bob, now a moderator, invites Kate even though allow_user_invites is false
+        escalus:send(Bob, stanza_mediated_invitation(Room, Kate)),
+
+        %% Kate receives the invitation
+        Inv = escalus:wait_for_stanza(Kate),
+        is_invitation(Inv),
+        escalus:assert(is_stanza_from, [room_address(Room)], Inv)
+    end).
+
 %%--------------------------------------------------------------------
 %%  Admin use case tests
 %%
@@ -1246,6 +1377,7 @@ admin_get_form(ConfigIn) ->
         escalus:send(Alice, F),
         Form = escalus:wait_for_stanza(Alice),
         escalus:assert(is_iq_result, Form),
+        RoomJID = rpc(mim(), jid, make, [?config(room, Config), muc_host(), <<>>]),
         ok
     end),
     ok.
@@ -1468,6 +1600,145 @@ admin_member_list(ConfigIn) ->
         Error = escalus:wait_for_stanza(Kate),
         escalus:assert(is_error, [<<"auth">>, <<"forbidden">>], Error)
   end).
+
+%% An admin can set another user's reserved nickname through the member list by including the 'nick' attribute
+admin_sets_reserved_nick(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, admin_room_opts(), UserSpecs, fun(Config, Alice, Bob) ->
+        Room = ?config(room, Config),
+        BobJID = escalus_utils:get_short_jid(Bob),
+        Nick = fresh_nick_name(<<"bobsnick">>),
+        %% Bob has no reserved nickname yet
+        ?assert_equal(<<>>, get_nick(Bob)),
+        %% Alice (owner) makes Bob a member and reserves a nickname for him
+        escalus:send(Alice, stanza_set_nicks(Room, [{BobJID, <<"member">>, Nick}])),
+        escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice)),
+        %% Bob's reserved nickname is now set
+        ?assert_equal(Nick, get_nick(Bob)),
+        unset_nick(Bob)
+    end).
+
+%% An admin can unset another user's reserved nickname with an empty 'nick'
+admin_unsets_reserved_nick(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, admin_room_opts(), UserSpecs, fun(Config, Alice, Bob) ->
+        Room = ?config(room, Config),
+        BobJID = escalus_utils:get_short_jid(Bob),
+        Nick = fresh_nick_name(<<"bobsnick">>),
+        %% Bob reserves a nickname for himself
+        set_nick(Bob, Nick),
+        ?assert_equal(Nick, get_nick(Bob)),
+        %% Alice (owner) unsets Bob's reserved nickname
+        escalus:send(Alice, stanza_set_nicks(Room, [{BobJID, <<"member">>, <<>>}])),
+        escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice)),
+        ?assert_equal(<<>>, get_nick(Bob))
+    end).
+
+%% A reserved nickname already taken by another user cannot be assigned
+admin_sets_conflicting_reserved_nick(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}, {kate, 1}],
+    story_with_room(ConfigIn, admin_room_opts(), UserSpecs, fun(Config, Alice, Bob, Kate) ->
+        Room = ?config(room, Config),
+        BobJID = escalus_utils:get_short_jid(Bob),
+        Nick = fresh_nick_name(<<"bestnick">>),
+        %% Kate reserves the nickname first
+        set_nick(Kate, Nick),
+        %% Alice tries to give the same nickname to Bob
+        escalus:send(Alice, stanza_set_nicks(Room, [{BobJID, <<"member">>, Nick}])),
+        escalus:assert(is_error, [<<"cancel">>, <<"conflict">>],
+                       escalus:wait_for_stanza(Alice)),
+        %% Bob's nickname stays unset
+        ?assert_equal(<<>>, get_nick(Bob)),
+        unset_nick(Kate)
+    end).
+
+%% A non-admin user cannot change another user's reserved nickname
+user_cannot_set_others_reserved_nick(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}, {kate, 1}],
+    story_with_room(ConfigIn, admin_room_opts(), UserSpecs, fun(Config, _Alice, Bob, Kate) ->
+        Room = ?config(room, Config),
+        KateJID = escalus_utils:get_short_jid(Kate),
+        Nick = fresh_nick_name(<<"katenick">>),
+        %% Bob has no affiliation, so he cannot manage Kate's reserved nickname
+        escalus:send(Bob, stanza_set_nicks(Room, [{KateJID, <<"none">>, Nick}])),
+        escalus:assert(is_error, [<<"auth">>, <<"forbidden">>],
+                       escalus:wait_for_stanza(Bob)),
+        ?assert_equal(<<>>, get_nick(Kate))
+    end).
+
+%% removing user from the system removes them from a room
+admin_remove_user(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, admin_room_opts(), UserSpecs, fun(Config, Alice, Bob) ->
+        Room = ?config(room, Config),
+        %% Bob joins room
+        add_user_to_room(Bob, Room, Alice),
+        %% Request member list
+        List = get_member_list(Alice, Room),
+        %% Bob should be on the list
+        true = is_iq_with_affiliation(List, <<"member">>),
+        true = is_iq_with_short_jid(List, Bob),
+        %% Remove Bob's account
+        remove_user(Bob),
+        %% Request again
+        List2 = get_member_list(Alice, Room),
+        escalus:assert(is_iq_result, List2),
+        %% List should be empty
+        true = is_item_list_empty(List2),
+        ok
+    end).
+
+admin_remove_user_from_offline_room(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, admin_room_opts(), UserSpecs, fun(Config, Alice, Bob) ->
+        Room = ?config(room, Config),
+        %% Bob joins room
+        add_user_to_room(Bob, Room, Alice),
+        %% Request member list
+        List = get_member_list(Alice, Room),
+        %% Bob should be on the list
+        true = is_iq_with_affiliation(List, <<"member">>),
+        true = is_iq_with_short_jid(List, Bob),
+        %% make Bob offline so that we can hibernate the room
+        escalus_client:stop(Config, Bob),
+        %% stop room process
+        stop_room(Room),
+        %% Remove Bob's account
+        remove_user(Bob),
+        %% Request again
+        List2 = get_member_list(Alice, Room),
+        escalus:assert(is_iq_result, List2),
+        %% List should be empty
+        true = is_item_list_empty(List2),
+        RoomJID = rpc(mim(), jid, make, [Room, muc_host(), <<>>]),
+        assert_room_event(mod_muc_deep_hibernations, RoomJID),
+        assert_room_event(mod_muc_process_recreations, RoomJID),
+        ok
+    end).
+
+stop_room(Room) ->
+    {ok, Pid} = rpc(mim(), mod_muc_online_backend, find_room_pid,
+            [domain_helper:host_type(), muc_host(), Room]),
+    Pid ! stop_persistent_room_process,
+    wait_helper:wait_until(fun() ->
+                               rpc(mim(), mod_muc_online_backend, find_room_pid,
+                                   [domain_helper:host_type(), muc_host(), Room])
+                           end, {error, not_found}),
+    ok.
+
+remove_user(Bob) ->
+    BJ = escalus_client:full_jid(Bob),
+    B = jid:from_binary(BJ),
+    true = rpc(mim(), ejabberd_auth, does_user_exist, [B]),
+    ok = rpc(mim(), ejabberd_auth, remove_user, [B]),
+    false = rpc(mim(), ejabberd_auth, does_user_exist, [B]).
+
+add_user_to_room(Bob, Room, Alice) ->
+    escalus:send(Bob, stanza_muc_enter_room(Room, <<"bob">>)),
+    escalus:wait_for_stanzas(Bob, 2),
+    Items = [{escalus_utils:get_short_jid(Bob), <<"member">>}],
+    escalus:send(Alice, stanza_set_affiliations(Room, Items)),
+    escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice)).
 
 check_memberlist(LoginData, yes, Config) ->
     escalus:send(LoginData, stanza_affiliation_list_request(
@@ -1977,6 +2248,32 @@ admin_mo_invite_mere(ConfigIn) ->
         escalus:assert(is_stanza_from, [room_address(?config(room, Config))], Error)
     end).
 
+%%  A member may invite when allow_user_invites is enabled
+admin_mo_invite_allowed(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}, {kate, 1}],
+    RoomOpts = admin_mo_room_opts() ++ [{allow_user_invites, true}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Alice, Bob, Kate) ->
+        %% Make Bob a member
+        Items = [{escalus_utils:get_short_jid(Bob), <<"member">>}],
+        escalus:send(Alice, stanza_set_affiliations(?config(room,Config), Items)),
+        escalus:wait_for_stanza(Alice),
+
+        %% Bob gets an invitation
+        escalus:wait_for_stanza(Bob),
+
+        %% Bob joins room
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 2),
+
+        %% Bob invites Kate
+        escalus:send(Bob, stanza_mediated_invitation(?config(room,Config), Kate)),
+
+        %% Kate receives the invitation
+        Inv = escalus:wait_for_stanza(Kate),
+        is_invitation(Inv),
+        escalus:assert(is_stanza_from, [room_address(?config(room, Config))], Inv)
+    end).
+
 %%--------------------------------------------------------------------
 %%  Occupant use case tests
 %%
@@ -2047,8 +2344,8 @@ groupchat_user_enter_no_nickname(ConfigIn) ->
 % Examples 20, 21, 22
 % Fails - no 110 status code in the self-presence messages
 muc_user_enter(ConfigIn) ->
-    UserSpecs = [{alice, 0}, {bob, 1}, {kate, 1}],
-    story_with_room(ConfigIn, [], UserSpecs, fun(Config, Bob, Kate) ->
+    UserSpecs = [{alice, 1}, {bob, 1}, {kate, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, _Alice, Bob, Kate) ->
         %Bob enters the room
         escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
 
@@ -2080,8 +2377,8 @@ muc_user_enter(ConfigIn) ->
 % fails - sends an additional message instead of including code 100 in the presence
 enter_non_anonymous_room(ConfigIn) ->
     RoomOpts = [{anonymous, false}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
         %should include code 100 in the presence messages to inform users alobut the room being non-annymous.
         %sends an additional simple message instead
@@ -2099,8 +2396,8 @@ enter_non_anonymous_room(ConfigIn) ->
 %Example 27
 deny_access_to_password_protected_room(ConfigIn) ->
     RoomOpts = [{password_protected, true}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
         escalus_assert:is_error(escalus:wait_for_stanza(Bob), <<"auth">>, <<"not-authorized">>)
     end).
@@ -2109,8 +2406,8 @@ deny_access_to_password_protected_room(ConfigIn) ->
 % Fails - no 110 status code in the self-presence messages
 enter_password_protected_room(ConfigIn) ->
     RoomOpts = [{password_protected, true}, {password, ?PASSWORD}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         escalus:send(Bob, stanza_muc_enter_password_protected_room(?config(room, Config), escalus_utils:get_username(Bob), ?PASSWORD)),
         Presence = escalus:wait_for_stanza(Bob),
         is_self_presence(Bob, ?config(room, Config), Presence)
@@ -2119,8 +2416,8 @@ enter_password_protected_room(ConfigIn) ->
 %Example 29
 deny_accesss_to_memebers_only_room(ConfigIn) ->
     RoomOpts = [{members_only, true}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
         escalus_assert:is_error(escalus:wait_for_stanza(Bob), <<"auth">>, <<"registration-required">>)
     end).
@@ -2224,8 +2521,8 @@ multi_sessions_exit_session(ConfigIn) ->
 % Entering the room by one user from different devices with multiple sessions disabled
 deny_entry_with_multiple_sessions_disallowed(ConfigIn) ->
     RoomOpts = [{allow_multiple_sessions, false}],
-    UserSpecs = [{alice, 0}, {bob, 2}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob, Bob2) ->
+    UserSpecs = [{alice, 1}, {bob, 2}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob, Bob2) ->
         EnterRoomStanza = stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob)),
         escalus:send(Bob, EnterRoomStanza),
 
@@ -2243,12 +2540,12 @@ deny_entry_with_multiple_sessions_disallowed(ConfigIn) ->
 %fails: wrong error type. should be: 'wait', received: 'cancel'
 deny_entry_user_limit_reached(ConfigIn) ->
     RoomOpts = [{max_users, 1}],
-    UserSpecs = [{alice, 0}, {bob, 2}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Alice, Bob) ->
-        escalus:send(Alice , stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Alice))),
-        escalus:wait_for_stanzas(Alice, 2),
-        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
-        escalus_assert:is_error(escalus:wait_for_stanza(Bob), <<"wait">>, <<"service-unavailable">>)
+    UserSpecs = [{alice, 1}, {bob, 2}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob1, Bob2) ->
+        escalus:send(Bob1, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob1))),
+        escalus:wait_for_stanzas(Bob1, 2),
+        escalus:send(Bob2, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob2))),
+        escalus_assert:is_error(escalus:wait_for_stanza(Bob2), <<"wait">>, <<"service-unavailable">>)
     end).
 
 %%Example 33
@@ -2265,18 +2562,6 @@ deny_entry_user_limit_reached(ConfigIn) ->
 % If a user seeks to enter a non-existent room, servers behaviour is undefined.
 % See the xep: http://xmpp.org/extensions/xep-0045.html/#enter-nonexistent
 %
-
-%Example 34
-enter_room_with_logging(ConfigIn) ->
-    RoomOpts = [{logging, true}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
-        %Bob enters the room
-        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
-        Presence = escalus:wait_for_stanza(Bob),
-        is_self_presence(Bob, ?config(room, Config), Presence),
-        has_status_codes(Presence, [<<"170">>])
-    end).
 
 %Example 35
 send_history(ConfigIn) ->
@@ -2491,7 +2776,7 @@ no_history(Config) ->
         escalus:wait_for_stanza(Bob),
         escalus:wait_for_stanzas(Eve, 3), %presences
         escalus:wait_for_stanza(Eve), %topic
-        timer:wait(5000),
+        timer:sleep(5000),
         escalus_assert:has_no_stanzas(Alice),
         escalus_assert:has_no_stanzas(Bob),
         escalus_assert:has_no_stanzas(Eve)
@@ -2500,8 +2785,8 @@ no_history(Config) ->
 %Example 42
 subject(ConfigIn) ->
     RoomOpts = [{subject, ?SUBJECT}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
         escalus:wait_for_stanza(Bob),
         Stanza = escalus:wait_for_stanza(Bob),
@@ -2515,8 +2800,8 @@ subject(ConfigIn) ->
 %Example 43
 %Fails - the message should contain an empty subject element
 no_subject(ConfigIn)->
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, [], UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, _Alice, Bob) ->
         escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
         escalus:wait_for_stanza(Bob),
         #xmlel{children = []} = exml_query:subelement(escalus:wait_for_stanza(Bob), <<"subject">>)
@@ -2547,6 +2832,41 @@ send_to_all(ConfigIn) ->
         escalus_assert:has_no_stanzas(Kate)
     end).
 
+acl_deny(ConfigIn) ->
+    ok = rpc(mim(), meck, expect, [acl, match_rule,
+                                   fun(_, _, muc, #jid{luser = K}) ->
+                                       case K of
+                                           <<"kate", _/binary>> -> deny;
+                                           _ -> allow
+                                       end;
+                                      (_, _, _, _) ->
+                                          allow
+                                   end]),
+    UserSpecs = [{alice, 1}, {bob, 1}, {kate, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, _Alice, Bob, Kate) ->
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
+        escalus:wait_for_stanzas(Bob, 2),
+        escalus:send(Kate, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Kate))),
+        Res = escalus_client:wait_for_stanza(Kate),
+        escalus:assert(is_presence_with_type, [<<"error">>], Res),
+        ?assertEqual(<<"403">>, exml_query:path(Res, [{element, <<"error">>}, {attr, <<"code">>}])),
+        ok
+    end).
+
+member_must_not_send_service_messages(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, _Alice, Bob) ->
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
+        escalus:wait_for_stanzas(Bob, 2),
+        Msg = <<"chat message">>,
+        Id = <<"MyID">>,
+        Stanza = escalus_stanza:set_id(escalus_stanza:groupchat_to(muc_host(), Msg), Id),
+        escalus:send(Bob, Stanza),
+        Res = escalus:wait_for_stanza(Bob),
+        ?assertEqual(<<"error">>, exml_query:attr(Res, <<"type">>)),
+        ?assertEqual(<<"403">>, exml_query:path(Res, [{element, <<"error">>}, {attr, <<"code">>}])),
+        ok
+    end).
 
 %Examples 46, 47
 send_and_receive_private_message_client_with_x_elem(ConfigIn) ->
@@ -2612,6 +2932,132 @@ send_private_groupchat(ConfigIn) ->
 
         escalus_assert:has_no_stanzas(Bob),
         escalus_assert:has_no_stanzas(Kate)
+    end).
+
+route_chat_to_room(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, Alice, Bob) ->
+        escalus:send(Alice, stanza_muc_enter_room(?config(room, Config), <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 3),
+        escalus:wait_for_stanza(Alice),
+
+        RoomAddress = room_address(?config(room, Config)),
+        %% Bob sends a chat message to the bare room JID (not to a nick)
+        ChatMsg = escalus_stanza:chat_to(RoomAddress, <<"hello room">>),
+        escalus:send(Bob, ChatMsg),
+
+        %% Bob receives not-acceptable error - private messages to conference not allowed
+        Err = escalus:wait_for_stanza(Bob),
+        escalus:assert(is_error, [<<"modify">>, <<"not-acceptable">>], Err),
+        escalus:assert(is_stanza_from, [RoomAddress], Err),
+
+        %% Bob remains in the room: a subsequent groupchat round-trips normally
+        escalus:send(Bob, escalus_stanza:groupchat_to(RoomAddress, <<"check">>)),
+        escalus:wait_for_stanza(Bob),
+        escalus:wait_for_stanza(Alice)
+    end).
+
+route_error_message_to_room_from_occupant(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, Alice, Bob) ->
+        escalus:send(Alice, stanza_muc_enter_room(?config(room, Config), <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 3),
+        escalus:wait_for_stanza(Alice),
+
+        %% Bob (occupant) sends type="error" message -> expulsion branch
+        ErrMsgBob = #xmlel{name = <<"message">>,
+                           attrs = #{<<"type">> => <<"error">>,
+                                     <<"to">> => room_address(?config(room, Config))}},
+        escalus:send(Bob, ErrMsgBob),
+
+        %% Bob receives his own unavailable presence - he was expelled
+        BobUnavailable = escalus:wait_for_stanza(Bob),
+        escalus:assert(is_presence_with_type, [<<"unavailable">>], BobUnavailable),
+        escalus:assert(is_stanza_from, [room_address(?config(room, Config), <<"bob">>)], BobUnavailable),
+
+        %% Alice also sees Bob's departure
+        AliceSeesBobGone = escalus:wait_for_stanza(Alice),
+        escalus:assert(is_presence_with_type, [<<"unavailable">>], AliceSeesBobGone),
+        escalus:assert(is_stanza_from, [room_address(?config(room, Config), <<"bob">>)], AliceSeesBobGone)
+    end).
+
+route_error_message_to_room_from_non_occupant(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {kate, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, Alice, Kate) ->
+        escalus:send(Alice, stanza_muc_enter_room(?config(room, Config), <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+
+        %% Kate (non-occupant) sends type="error" message -> silent drop
+        ErrMsgKate = #xmlel{name = <<"message">>,
+                            attrs = #{<<"type">> => <<"error">>,
+                                      <<"to">> => room_address(?config(room, Config))}},
+        escalus:send(Kate, ErrMsgKate),
+
+        %% Kate receives nothing - the stanza was silently dropped
+        escalus_assert:has_no_stanzas(Kate),
+
+        %% Room is still operational: Alice's sentinel works
+        escalus:send(Alice, escalus_stanza:groupchat_to(room_address(?config(room, Config)), <<"sentinel-2">>)),
+        escalus:wait_for_stanza(Alice)
+    end).
+
+route_unknown_message_type_to_room(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, Alice, Bob) ->
+        escalus:send(Alice, stanza_muc_enter_room(?config(room, Config), <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 3),
+        escalus:wait_for_stanza(Alice),
+
+        %% Bob sends a headline message to the room - falls through to the catch-all clause
+        HeadlineMsg = #xmlel{name = <<"message">>,
+                             attrs = #{<<"type">> => <<"headline">>,
+                                       <<"to">> => room_address(?config(room, Config))}},
+        escalus:send(Bob, HeadlineMsg),
+
+        %% Bob receives not-acceptable error with "Improper message type" text
+        Err = escalus:wait_for_stanza(Bob),
+        escalus:assert(is_error, [<<"modify">>, <<"not-acceptable">>], Err),
+        escalus:assert(is_stanza_from, [room_address(?config(room, Config))], Err),
+
+        %% Bob remains in the room: a subsequent groupchat round-trips normally
+        escalus:send(Bob, escalus_stanza:groupchat_to(room_address(?config(room, Config)), <<"sentinel">>)),
+        escalus:wait_for_stanza(Bob),
+        escalus:wait_for_stanza(Alice)
+    end).
+
+iq_reply_to_nick(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, Alice, Bob) ->
+        escalus:send(Alice, stanza_muc_enter_room(?config(room, Config), <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 3),
+        escalus:wait_for_stanza(Alice),
+
+        BobNickJID = room_address(?config(room, Config), <<"bob">>),
+        AliceNickJID = room_address(?config(room, Config), <<"alice">>),
+
+        IqGet = escalus_stanza:to(escalus_stanza:iq_get(?NS_DISCO_INFO, []), BobNickJID),
+        escalus:send(Alice, IqGet),
+
+        ForwardedReq = escalus:wait_for_stanza(Bob),
+        escalus:assert(is_iq_get, [], ForwardedReq),
+        escalus:assert(is_stanza_from, [AliceNickJID], ForwardedReq),
+
+        escalus:send(Bob, escalus_stanza:iq_result(ForwardedReq)),
+
+        ForwardedResult = escalus:wait_for_stanza(Alice),
+        escalus:assert(is_iq_result, [ForwardedReq], ForwardedResult),
+        escalus:assert(is_stanza_from, [BobNickJID], ForwardedResult),
+
+        escalus_assert:has_no_stanzas(Bob),
+        escalus_assert:has_no_stanzas(Alice)
     end).
 
 %Examples  49, 50
@@ -3087,6 +3533,42 @@ disco_items_nonpublic(ConfigIn) ->
         escalus:assert(is_error, [<<"auth">>, <<"forbidden">>], Error)
     end).
 
+service_vcard(Config) ->
+    escalus:fresh_story(Config, [{alice, 1}], fun(Alice) ->
+        Res = escalus:send_iq_and_wait_for_result(Alice, muc_helper:stanza_service_get_vcard()),
+        escalus:assert(is_stanza_from, [muc_helper:muc_host()], Res),
+        [VCard] = exml_query:subelements(Res, <<"vCard">>),
+        ?NS_VCARD = exml_query:attr(VCard, <<"xmlns">>),
+        <<"ejabberd/mod_muc">> = exml_query:path(VCard, [{element, <<"FN">>}, cdata]),
+        ?assertNotEqual(undefined, exml_query:subelement(VCard, <<"URL">>)),
+        ?assertNotEqual(undefined, exml_query:subelement(VCard, <<"DESC">>))
+    end).
+
+service_unique_room_id(Config) ->
+    escalus:fresh_story(Config, [{alice, 1}], fun(Alice) ->
+        Res1 = escalus:send_iq_and_wait_for_result(Alice, muc_helper:stanza_service_get_unique()),
+        escalus:assert(is_stanza_from, [muc_helper:muc_host()], Res1),
+        [Unique1] = exml_query:subelements(Res1, <<"unique">>),
+        ?NS_MUC_UNIQUE = exml_query:attr(Unique1, <<"xmlns">>),
+        Id1 = exml_query:cdata(Unique1),
+        ?assertNotEqual(<<"">>, Id1),
+        Res2 = escalus:send_iq_and_wait_for_result(Alice, muc_helper:stanza_service_get_unique()),
+        [Unique2] = exml_query:subelements(Res2, <<"unique">>),
+        Id2 = exml_query:cdata(Unique2),
+        ?assertNotEqual(Id1, Id2)
+    end).
+
+service_unknown_iq_error(Config) ->
+    escalus:fresh_story(Config, [{alice, 1}], fun(Alice) ->
+        UnknownIQ = escalus_stanza:setattr(
+                      escalus_stanza:iq_get(<<"urn:example:unknown">>, []),
+                      <<"to">>, muc_helper:muc_host()),
+        escalus:send(Alice, UnknownIQ),
+        Error = escalus:wait_for_stanza(Alice),
+        escalus:assert(is_error, [<<"cancel">>, <<"feature-not-implemented">>], Error),
+        escalus:assert(is_stanza_from, [muc_helper:muc_host()], Error)
+    end).
+
 probe_metrics_are_updated(Config) ->
     #{online := Online, hibernated := Hibernated} = InitialCount = count_rooms(),
     RoomName = fresh_room_name(),
@@ -3355,8 +3837,8 @@ reserved_room_configuration(Config) ->
 %%  ejabberd used to return error with no type
 config_denial(ConfigIn) ->
     RoomOpts = [{persistent, true}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         %% Bob requests configuration form
         escalus:send(Bob, stanza_to_room(
             escalus_stanza:iq_get(?NS_MUC_OWNER,[]), ?config(room, Config))),
@@ -3436,74 +3918,6 @@ configure_errors(ConfigIn) ->
               escalus:assert(is_error, [<<"modify">>, <<"bad-request">>],
                              escalus:send_and_wait(Alice, form_helper:remove_forms(Req)))
       end).
-
-%%  Example 171
-%%  This test needs enabled mod_muc_log module and {access_log, muc_create} in options
-%%  This test fails, ejabberd doesn't seem to send status code when room privacy changes
-configure_logging(ConfigIn) ->
-    RoomOpts = [{persistent, true}, {anonymous, true}],
-    UserSpecs = [{alice, 1}, {bob, 1}, {kate, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Alice, Bob, Kate) ->
-        %% Bob joins room
-        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Bob))),
-        escalus:send(Kate, stanza_muc_enter_room(?config(room, Config), escalus_utils:get_username(Kate))),
-        escalus:wait_for_stanzas(Bob, 3),
-        escalus:wait_for_stanzas(Kate, 3),
-
-        %% Alice requests configuration form
-        escalus:send(Alice, stanza_to_room(
-            escalus_stanza:iq_get(?NS_MUC_OWNER,[]), ?config(room, Config))),
-
-        %% Alice receives form
-        Res = escalus:wait_for_stanza(Alice),
-        true = is_form(Res),
-        escalus:assert(is_stanza_from, [room_address(?config(room, Config))], Res),
-
-        %% Configure room with logging enabled
-        Fields = [#{var => <<"muc#roomconfig_enablelogging">>, values => [<<"1">>],
-                    type => <<"boolean">>}],
-        Form = stanza_configuration_form(?config(room, Config), Fields),
-        Result = escalus:send_iq_and_wait_for_result(Alice, Form),
-        escalus:assert(is_stanza_from,
-            [room_address(?config(room, Config))], Result),
-
-        Res2 = escalus:wait_for_stanza(Bob),
-        true = is_message_with_status_code(Res2, <<"170">>),
-        true = is_groupchat_message(Res2),
-        escalus:assert(is_stanza_from, [room_address(?config(room, Config))], Res2),
-
-        escalus:wait_for_stanza(Kate),
-
-        %% Alice requests configuration form again
-        escalus:send(Alice, stanza_to_room(
-            escalus_stanza:iq_get(?NS_MUC_OWNER,[]), ?config(room, Config))),
-
-        %% Alice receives form
-        Res3 = escalus:wait_for_stanza(Alice),
-        true = is_form(Res3),
-        escalus:assert(is_stanza_from, [room_address(?config(room, Config))], Res3),
-
-        %% Simple message exchange
-        Msg = <<"chat message">>,
-        escalus:send(Bob, escalus_stanza:groupchat_to(room_address(?config(room, Config)), Msg)),
-        assert_is_message_correct(?config(room, Config), escalus_utils:get_username(Bob), <<"groupchat">>, Msg, escalus:wait_for_stanza(Bob)),
-        assert_is_message_correct(?config(room, Config), escalus_utils:get_username(Bob), <<"groupchat">>, Msg, escalus:wait_for_stanza(Kate)),
-
-        %% Disable logging
-        Fields2 = [#{var => <<"muc#roomconfig_enablelogging">>, values => [<<"0">>], type => <<"boolean">>}],
-        Form2 = stanza_configuration_form(?config(room, Config), Fields2),
-        Result2 = escalus:send_iq_and_wait_for_result(Alice, Form2),
-        escalus:assert(is_stanza_from,
-            [room_address(?config(room, Config))], Result2),
-
-        Res4 = escalus:wait_for_stanza(Bob),
-        true = is_message_with_status_code(Res4, <<"171">>),
-        true = is_groupchat_message(Res4),
-        escalus:assert(is_stanza_from, [room_address(?config(room, Config))], Res4),
-
-        escalus:wait_for_stanza(Kate)
-    end).
-
 
 %%  Example 171
 %%  This test fails, ejabberd apparently doesn't send room status update after privacy-related update
@@ -4029,8 +4443,8 @@ destroy(ConfigIn) ->
 %%  Ejabberd used to return forbidden error without a type attribute
 destroy_unauthorized(ConfigIn) ->
     RoomOpts = [{persistent, true}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         %% Bob tries to destroy Alice's room
         escalus:send(Bob, stanza_destroy_room(?config(room, Config))),
 
@@ -4184,10 +4598,10 @@ pagination_index_out_of_range_above(Config) ->
         end,
     escalus:fresh_story(Config, [{alice, 1}], F).
 
-pagination_index_out_of_range_bellow(Config) ->
+pagination_index_out_of_range_below(Config) ->
     F = fun(Alice) ->
         RSM = #rsm_in{index = -1},
-        escalus:send(Alice, stanza_room_list_request(<<"index_out_of_range_bellow_range">>, RSM)),
+        escalus:send(Alice, stanza_room_list_request(<<"index_out_of_range_below_range">>, RSM)),
         wait_empty_rset(Alice, 15),
         ok
         end,
@@ -4222,24 +4636,24 @@ pagination_all_with_offline(Config) ->
 
 deny_access_to_http_password_protected_room_wrong_password(ConfigIn) ->
     RoomOpts = [{password_protected, true}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         escalus:send(Bob, stanza_muc_enter_password_protected_room(?config(room, Config), escalus_utils:get_username(Bob), <<"badpass">>)),
         escalus_assert:is_error(escalus:wait_for_stanza(Bob), <<"auth">>, <<"not-authorized">>)
     end).
 
 deny_access_to_http_password_protected_room_service_unavailable(ConfigIn) ->
     RoomOpts = [{password_protected, true}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         escalus:send(Bob, stanza_muc_enter_password_protected_room(?config(room, Config), escalus_utils:get_username(Bob), ?PASSWORD)),
         escalus_assert:is_error(escalus:wait_for_stanza(Bob, 6000), <<"cancel">>, <<"service-unavailable">>)
     end).
 
 enter_http_password_protected_room(ConfigIn) ->
     RoomOpts = [{password_protected, true}],
-    UserSpecs = [{alice, 0}, {bob, 1}],
-    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, Bob) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, RoomOpts, UserSpecs, fun(Config, _Alice, Bob) ->
         Room = ?config(room, Config),
         Username = escalus_utils:get_username(Bob),
         Stanza = stanza_muc_enter_password_protected_room(Room, Username,
@@ -4385,7 +4799,6 @@ hibernated_room_is_stopped_and_restored_by_presence(Config) ->
         escalus:wait_for_stanza(Bob),
         leave_room(RoomName, Bob),
         true = wait_for_room_to_be_stopped(Pid, timer:seconds(8)),
-        ct:sleep(timer:seconds(1)),
 
         escalus:send(Bob, stanza_join_room(RoomName, <<"bob">>)),
         Presence = escalus:wait_for_stanza(Bob, ?WAIT_TIMEOUT),
@@ -4397,6 +4810,59 @@ hibernated_room_is_stopped_and_restored_by_presence(Config) ->
         ok
     end),
 
+    destroy_room(muc_host(), RoomName),
+    forget_room(host_type(), muc_host(), RoomName).
+
+hibernated_room_is_stopped_and_restored_by_presence_user_not_allowed(Config) ->
+    RoomName = fresh_room_name(),
+    ok = rpc(mim(), meck, expect, [acl, match_rule,
+                                   fun(_, _, muc_create, #jid{luser = K}) ->
+                                       case K of
+                                           <<"bob", _/binary>> -> deny;
+                                           _ -> allow
+                                       end;
+                                      (_, _, _, _) ->
+                                          allow
+                                   end]),
+    escalus:fresh_story(Config, [{alice, 1}, {bob, 1}], fun(Alice, Bob) ->
+        Opts = [{persistentroom, true},
+                {subject, <<"Restorable">>}],
+        Result = given_fresh_room_with_participants_is_hibernated(Alice, RoomName, Opts, Bob),
+        {ok, _RoomJID, Pid} = Result,
+        leave_room(RoomName, Alice),
+        escalus:wait_for_stanza(Bob),
+        leave_room(RoomName, Bob),
+        true = wait_for_room_to_be_stopped(Pid, timer:seconds(8)),
+        escalus:send(Bob, stanza_join_room(RoomName, <<"bob">>)),
+        Presence = escalus:wait_for_stanza(Bob, ?WAIT_TIMEOUT),
+        escalus:assert(is_presence_with_type, [<<"error">>], Presence),
+        ?assertEqual(<<"405">>, exml_query:path(Presence, [{element, <<"error">>}, {attr, <<"code">>}])),
+        ok
+    end),
+    destroy_room(muc_host(), RoomName),
+    forget_room(host_type(), muc_host(), RoomName).
+
+hibernated_room_is_stopped_and_restoration_by_presence_fails(Config) ->
+    RoomName = fresh_room_name(),
+    escalus:fresh_story(Config, [{alice, 1}, {bob, 1}], fun(Alice, Bob) ->
+        Opts = [{persistentroom, true},
+                {subject, <<"Restorable">>}],
+        Result = given_fresh_room_with_participants_is_hibernated(Alice, RoomName, Opts, Bob),
+        {ok, _RoomJID, Pid} = Result,
+        leave_room(RoomName, Alice),
+        escalus:wait_for_stanza(Bob),
+        leave_room(RoomName, Bob),
+        true = wait_for_room_to_be_stopped(Pid, timer:seconds(8)),
+        ok = rpc(mim(), meck, expect, [mod_muc_backend, restore_room,
+                                       fun(_, _, _) ->
+                                           {error, fails}
+                                       end]),
+        escalus:send(Bob, stanza_join_room(RoomName, <<"bob">>)),
+        Presence = escalus:wait_for_stanza(Bob, ?WAIT_TIMEOUT),
+        escalus:assert(is_presence_with_type, [<<"error">>], Presence),
+        ?assertEqual(<<"503">>, exml_query:path(Presence, [{element, <<"error">>}, {attr, <<"code">>}])),
+        ok
+    end),
     destroy_room(muc_host(), RoomName),
     forget_room(host_type(), muc_host(), RoomName).
 
@@ -4676,9 +5142,6 @@ maybe_rsm_max(Max) when is_integer(Max) ->
 skip_undefined(Xs) ->
     [X || X <- Xs, X =/= undefined].
 
-i2b(X) when is_integer(X) ->
-    integer_to_binary(X).
-
 wait_room_range(Client, FromN, ToN) ->
     wait_room_range(Client, 15, FromN-1, FromN, ToN).
 
@@ -4686,8 +5149,8 @@ wait_room_range(Client, TotalCount, Offset, FromN, ToN) ->
     IQ = escalus:wait_for_stanza(Client),
     Out = parse_result_iq(IQ),
     try
-        ?assert_equal(i2b(TotalCount),           Out#rsm_out.count),
-        ?assert_equal(i2b(Offset),               Out#rsm_out.index),
+        ?assert_equal(TotalCount,                Out#rsm_out.count),
+        ?assert_equal(Offset,                    Out#rsm_out.index),
         ?assert_equal(generate_room_name(FromN), Out#rsm_out.first),
         ?assert_equal(generate_room_name(ToN),   Out#rsm_out.last),
         ?assert_equal(generate_room_addrs(FromN, ToN), room_jids(Out)),
@@ -4701,7 +5164,7 @@ wait_empty_rset(Client, TotalCount) ->
     IQ = escalus:wait_for_stanza(Client),
     Out = parse_result_iq(IQ),
     try
-        ?assert_equal(i2b(TotalCount), Out#rsm_out.count),
+        ?assert_equal(TotalCount, Out#rsm_out.count),
         ?assert_equal([], room_jids(Out)),
         ok
     catch Class:Reason:StackTrace ->
@@ -4713,7 +5176,10 @@ room_jids(#rsm_out{items=Items}) ->
     [exml_query:attr(Item, <<"jid">>) || Item <- Items].
 
 parse_result_iq(#xmlel{name = <<"iq">>, children = [Query]}) ->
-    parse_result_query(Query).
+    parse_result_query(Query);
+parse_result_iq(Stanza) ->
+    ct:fail("Unexpected result: ~p", [Stanza]),
+    ok.
 
 parse_result_query(#xmlel{name = <<"query">>, children = Children}) ->
     %% rot1
@@ -4726,9 +5192,12 @@ parse_result_query(#xmlel{name = <<"query">>, children = Children}) ->
     Count = exml_query:path(Set, [{element, <<"count">>}, cdata]),
     #rsm_out{items = Items,
              first = First,
-             index = Index,
+             index = field_to_integer(Index),
              last = Last,
-             count = Count}.
+             count = field_to_integer(Count)}.
+
+field_to_integer(undefined) -> undefined;
+field_to_integer(B) when is_binary(B) -> binary_to_integer(B).
 
 create_already_registered_room(Config) ->
     Room = fresh_room_name(),
@@ -4742,7 +5211,8 @@ create_already_registered_room(Config) ->
     RoomJID = mongoose_helper:make_jid(Room, Host, <<>>),
     {ok, Pid} = rpc(mim(), mod_muc, room_jid_to_pid, [RoomJID]),
     %% Check that the stored pid is the same as the mecked pid
-    ?assert_equal(?FAKEPID, Pid).
+    P = ?FAKEPID,
+    ?assert_equal(P, Pid).
 
 check_presence_route_to_offline_room(Config) ->
     escalus:fresh_story(Config, [{alice, 1}], fun(Alice) ->
@@ -4751,7 +5221,8 @@ check_presence_route_to_offline_room(Config) ->
         escalus:send(Alice, stanza_groupchat_enter_room_no_nick(Room)),
 
         %% Check that we receive the mecked pid instead of a real one
-        ?assertReceivedMatch(?FAKEPID, 3000)
+        P = ?FAKEPID,
+        ?assertReceivedMatch(P, 3000)
     end).
 
 check_message_route_to_offline_room(Config) ->
@@ -4764,7 +5235,36 @@ check_message_route_to_offline_room(Config) ->
         escalus:send(Alice, stanza_room_subject(Room, <<"Subject line">>)),
 
         %% Check that we receive the mecked pid instead of a real one
-        ?assertReceivedMatch(?FAKEPID, 3000)
+        P = ?FAKEPID,
+        ?assertReceivedMatch(P, 3000)
+    end).
+
+groupchat_traffic_rate_limit_exceeded(ConfigIn) ->
+    UserSpecs = [{alice, 1}, {bob, 1}],
+    story_with_room(ConfigIn, [], UserSpecs, fun(Config, Alice, Bob) ->
+        escalus:send(Alice, stanza_muc_enter_room(?config(room, Config), <<"alice">>)),
+        escalus:wait_for_stanzas(Alice, 2),
+        escalus:send(Bob, stanza_muc_enter_room(?config(room, Config), <<"bob">>)),
+        escalus:wait_for_stanzas(Bob, 3),
+        escalus:wait_for_stanza(Alice),
+
+        RoomAddress = room_address(?config(room, Config)),
+        %% First message is delivered normally (message=undefined, time elapsed)
+        escalus:send(Bob, escalus_stanza:groupchat_to(RoomAddress, <<"first">>)),
+        escalus:wait_for_stanza(Bob),   %% Bob's own reflection
+        escalus:wait_for_stanza(Alice), %% Alice receives it
+
+        escalus:send(Bob, escalus_stanza:groupchat_to(RoomAddress, <<"second">>)),
+
+        %% Third message while second is still queued
+        escalus:send(Bob, escalus_stanza:groupchat_to(RoomAddress, <<"third">>)),
+
+        %% Bob receives resource-constraint error for the third message
+        RateLimitErr = escalus:wait_for_stanza(Bob),
+        escalus:assert(is_error, [<<"wait">>, <<"resource-constraint">>], RateLimitErr),
+
+        %% Alice does not receive the rate-limited third message
+        escalus_assert:has_no_stanzas(Alice)
     end).
 
 %%--------------------------------------------------------------------
@@ -4822,10 +5322,10 @@ is_non_anonymous_history_message_correct(Room, SenderNick,Type,  Text, ReceivedM
     Type = exml_query:attr(ReceivedMessage, <<"type">>),
     Content = exml_query:path(ReceivedMessage, [{element, <<"body">>}, cdata]),
     Text = Content,
-    <<"http://jabber.org/protocol/address">> = exml:path(ReceivedMessage, [{element, <<"addresses">>}, {attr, <<"xmlns">>}]),
-    <<"oform">> = exml:path(ReceivedMessage, [{element, <<"addresses">>},{element, <<"address">>}, {attr, <<"type">>}]),
+    <<"http://jabber.org/protocol/address">> = exml_query:path(ReceivedMessage, [{element, <<"addresses">>}, {attr, <<"xmlns">>}]),
+    <<"oform">> = exml_query:path(ReceivedMessage, [{element, <<"addresses">>},{element, <<"address">>}, {attr, <<"type">>}]),
     JID = escalus_utils:get_jid(SenderNick),
-    JID = exml:path(ReceivedMessage, [{element, <<"addresses">>},{element, <<"address">>}, {attr, <<"jid">>}]).
+    JID = exml_query:path(ReceivedMessage, [{element, <<"addresses">>},{element, <<"address">>}, {attr, <<"jid">>}]).
 
 is_self_presence(User, Room, Presence) ->
     has_status_codes(Presence, [<<"110">>]),
@@ -5037,6 +5537,16 @@ stanza_set_affiliations(Room, List) ->
         end, List),
     stanza_to_room(escalus_stanza:iq_set(?NS_MUC_ADMIN, Payload), Room).
 
+stanza_set_nicks(Room, List) ->
+    Payload = lists:map(
+        fun({JID, Affiliation, Nick}) ->
+            #xmlel{name = <<"item">>,
+                   attrs = #{<<"jid">> => JID,
+                             <<"affiliation">> => Affiliation,
+                             <<"nick">> => Nick}}
+        end, List),
+    stanza_to_room(escalus_stanza:iq_set(?NS_MUC_ADMIN, Payload), Room).
+
 stanza_role_list_request(Room, Role) ->
     Payload = [ #xmlel{name = <<"item">>,
                        attrs = #{<<"role">> => Role}} ],
@@ -5045,11 +5555,6 @@ stanza_role_list_request(Room, Role) ->
 stanza_form_request(Room) ->
     Payload = [],
     stanza_to_room(escalus_stanza:iq_get(?NS_MUC_OWNER, Payload), Room).
-
-stanza_affiliation_list_request(Room, Affiliation) ->
-    Payload = [ #xmlel{name = <<"item">>,
-                       attrs = #{<<"affiliation">> => Affiliation}} ],
-    stanza_to_room(escalus_stanza:iq_get(?NS_MUC_ADMIN, Payload), Room).
 
 stanza_ban_list_request(Room) ->
     stanza_affiliation_list_request(Room, <<"outcast">>).

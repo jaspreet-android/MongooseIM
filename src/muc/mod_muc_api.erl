@@ -33,6 +33,7 @@
 -include("jlib.hrl").
 -include("mongoose_rsm.hrl").
 -include("mod_muc_room.hrl").
+-include_lib("kernel/include/logger.hrl").
 
 -type short_room_desc() :: #{jid := jid:jid(),
                              title := binary(),
@@ -126,7 +127,7 @@ verify_user(JID) ->
 -spec create_room(jid:jid(), jid:jid()) -> ok | {could_not_create_room, iolist()}.
 create_room(OwnerJID, UserRoomJID) ->
     CreationStanza = presence(OwnerJID, UserRoomJID, undefined),
-    ResponseAcc = ejabberd_router:route(OwnerJID, UserRoomJID, CreationStanza),
+    ResponseAcc = mongoose_router:route(mongoose_acc:new(OwnerJID, UserRoomJID, CreationStanza, ?LOCATION)),
     ResponseEl = mongoose_acc:element(ResponseAcc),
     verify_routing_result(ResponseEl).
 
@@ -134,7 +135,7 @@ create_room(OwnerJID, UserRoomJID) ->
 -spec unlock_room(jid:jid(), jid:jid()) -> ok | {could_not_create_room, iolist()}.
 unlock_room(OwnerJID, BareRoomJID) ->
     UnlockStanza = declination(OwnerJID, BareRoomJID),
-    ResponseAcc = ejabberd_router:route(OwnerJID, BareRoomJID, UnlockStanza),
+    ResponseAcc = mongoose_router:route(mongoose_acc:new(OwnerJID, BareRoomJID, UnlockStanza, ?LOCATION)),
     ResponseEl = #xmlel{} = mongoose_acc:element(ResponseAcc),
     verify_routing_result(ResponseEl).
 
@@ -190,29 +191,29 @@ invite_to_room(RoomJID, SenderJID, RecipientJID, Reason) ->
                                       <<"reason">> => Reason}
             },
             Invite = message(SenderJID, RecipientJID, <<>>, [X]),
-            ejabberd_router:route(SenderJID, RecipientJID, Invite),
+            mongoose_router:route(mongoose_acc:new(SenderJID, RecipientJID, Invite, ?LOCATION)),
             {ok, "Invitation sent successfully"};
         Error ->
             Error
     end.
 
--spec send_message_to_room(jid:jid(), jid:jid(), binary()) -> {ok, iolist()}.
+-spec send_message_to_room(jid:jid(), jid:jid(), binary()) -> {ok, binary()}.
 send_message_to_room(RoomJID, SenderJID, Message) ->
-    Body = #xmlel{name = <<"body">>,
+    Body = #xmlel{name = ~"body",
                   children = [#xmlcdata{content = Message}]},
-    Stanza = message(SenderJID, RoomJID, <<"groupchat">>, [Body]),
-    ejabberd_router:route(SenderJID, RoomJID, Stanza),
-    {ok, "Message sent successfully"}.
+    Stanza = message(SenderJID, RoomJID, ~"groupchat", [Body]),
+    mongoose_router:route(mongoose_acc:new(SenderJID, RoomJID, Stanza, ?LOCATION)),
+    {ok, ~"Message sent successfully"}.
 
--spec send_private_message(jid:jid(), jid:jid(), binary(), binary()) -> {ok, iolist()}.
+-spec send_private_message(jid:jid(), jid:jid(), binary(), binary()) -> {ok, binary()}.
 send_private_message(RoomJID, SenderJID, ToNick, Message) ->
     RoomJIDRes = jid:replace_resource(RoomJID, ToNick),
-    Body = #xmlel{name = <<"body">>,
+    Body = #xmlel{name = ~"body",
                   children = [#xmlcdata{content = Message}]},
-    X = #xmlel{name = <<"x">>, attrs = #{<<"xmlns">> => ?NS_MUC}},
-    Stanza = message(SenderJID, RoomJID, <<"chat">>, [Body, X]),
-    ejabberd_router:route(SenderJID, RoomJIDRes, Stanza),
-    {ok, "Message sent successfully"}.
+    X = #xmlel{name = ~"x", attrs = #{~"xmlns" => ?NS_MUC}},
+    Stanza = message(SenderJID, RoomJID, ~"chat", [Body, X]),
+    mongoose_router:route(mongoose_acc:new(SenderJID, RoomJIDRes, Stanza, ?LOCATION)),
+    {ok, ~"Message sent successfully"}.
 
 -spec kick_user_from_room(jid:jid(), binary(), binary()) ->
     {ok | room_not_found | moderator_not_found, iolist()}.
@@ -397,33 +398,33 @@ set_role(RoomJID, UserJID, Nick, Role) ->
             ?ROOM_NOT_FOUND_RESULT
     end.
 
--spec enter_room(jid:jid(), jid:jid(), binary() | undefined) -> {ok, iolist()}.
+-spec enter_room(jid:jid(), jid:jid(), binary() | undefined) -> {ok, binary()}.
 enter_room(RoomJID, UserJID, Password) ->
     Presence = presence(UserJID, RoomJID, Password),
-    ejabberd_router:route(UserJID, RoomJID, Presence),
-    {ok, "Entering room message sent successfully"}.
+    mongoose_router:route(mongoose_acc:new(UserJID, RoomJID, Presence, ?LOCATION)),
+    {ok, ~"Entering room message sent successfully"}.
 
--spec exit_room(jid:jid(), jid:jid()) -> {ok, iolist()}.
+-spec exit_room(jid:jid(), jid:jid()) -> {ok, binary()}.
 exit_room(RoomJID, UserJID) ->
     Presence = exit_room_presence(UserJID, RoomJID),
-    ejabberd_router:route(UserJID, RoomJID, Presence),
-    {ok, "Exiting room message sent successfully"}.
+    mongoose_router:route(mongoose_acc:new(UserJID, RoomJID, Presence, ?LOCATION)),
+    {ok, ~"Exiting room message sent successfully"}.
 
 %% Internal
 
--spec kick_user_from_room_raw(jid:jid(), jid:jid(), binary(), binary()) -> {ok, iolist()}.
+-spec kick_user_from_room_raw(jid:jid(), jid:jid(), binary(), binary()) -> {ok, binary()}.
 kick_user_from_room_raw(RoomJID, ModJID, Nick, ReasonIn) ->
-    Reason = #xmlel{name = <<"reason">>,
+    Reason = #xmlel{name = ~"reason",
                     children = [#xmlcdata{content = ReasonIn}]
                    },
-    Item = #xmlel{name = <<"item">>,
-                  attrs = #{<<"nick">> => Nick,
-                            <<"role">> => <<"none">>},
+    Item = #xmlel{name = ~"item",
+                  attrs = #{~"nick" => Nick,
+                            ~"role" => ~"none"},
                   children = [ Reason ]
                  },
-    IQ = iq(<<"set">>, ModJID, RoomJID, [ query(?NS_MUC_ADMIN, [ Item ]) ]),
-    ejabberd_router:route(ModJID, RoomJID, IQ),
-    {ok, "Kick message sent successfully"}.
+    IQ = iq(~"set", ModJID, RoomJID, [ query(?NS_MUC_ADMIN, [ Item ]) ]),
+    mongoose_router:route(mongoose_acc:new(ModJID, RoomJID, IQ, ?LOCATION)),
+    {ok, ~"Kick message sent successfully"}.
 
 -spec try_add_role_resource(jid:jid(), jid:jid(), mod_muc:role()) ->
     {ok, jid:jid()} | {error, not_found}.
@@ -476,12 +477,15 @@ to_user_map(#user{jid = JID, role = Role, nick = Nick}, true) ->
 
 -spec room_to_item(tuple(), jid:lserver(), jid:jid()) -> {true, short_room_desc()} | false.
 room_to_item({{Name, _}, Pid}, MUCServer, From) ->
-     case catch gen_fsm_compat:sync_send_all_state_event(
-                  Pid, {get_disco_item, From, <<"en">>}, 100) of
+     try gen_fsm_compat:sync_send_all_state_event(
+           Pid, {get_disco_item, From}, 100) of
          {item, Desc} ->
              Map = room_desc_to_map(Desc),
              {true, Map#{jid => jid:to_binary({Name, MUCServer, <<>>})}};
          _ ->
+             false
+     catch
+         _:_ ->
              false
      end.
 

@@ -3,13 +3,19 @@ Allow admin to acquire data about the node
 """
 type ServerAdminQuery @protected{
   "Get the status of the server"
-  status: Status
+  status: Status!
     @protected(type: GLOBAL)
   "Get MongooseIM node's current LogLevel"
-  getLoglevel: LogLevel
+  getLoglevel: LogLevel!
     @protected(type: GLOBAL)
   "Get the Erlang cookie of this node"
-  getCookie: String
+  getCookie: String!
+    @protected(type: GLOBAL)
+  "List configured host types with their modules and backends"
+  hostTypes: [HostTypeInfo!]!
+    @protected(type: GLOBAL)
+  "Global services and internal databases"
+  globalInfo: GlobalInfo!
     @protected(type: GLOBAL)
 }
 
@@ -27,13 +33,13 @@ type ServerAdminMutation @protected{
   removeFromCluster(node: String!): String
     @protected(type: GLOBAL)
   "Restart MongooseIM node"
-  restart: String
+  restart: String!
     @protected(type: GLOBAL)
   "Stop MongooseIM node"
-  stop: String
+  stop: String!
     @protected(type: GLOBAL)
   "Remove a MongooseIM node from Mnesia clustering config"
-  removeNode(node: String!): String
+  removeNode(node: String!): String!
     @protected(type: GLOBAL)
   "Set MongooseIM node's LogLevel"
   setLoglevel(level: LogLevel!): String
@@ -43,13 +49,13 @@ type ServerAdminMutation @protected{
 "Status of the server"
 type Status {
   "Code of the status"
-  statusCode: StatusCode
+  statusCode: StatusCode!
   "Message about the status"
-  message: String
+  message: String!
   "MongooseIM version"
-  version: String
+  version: String!
   "The hash of the commit that MongooseIM is running"
-  commitHash: String
+  commitHash: String!
 }
 
 "Specifies status of the server"
@@ -82,4 +88,44 @@ enum LogLevel {
   DEBUG
   "Log everything"
   ALL
+}
+
+"Key/value pair describing a module option."
+type ModuleOption {
+  "Option key (atom or string)"
+  key: String!
+  "Configured value rendered as string when available"
+  value: String
+}
+
+"Information about a loaded module for a given host type."
+type ModuleInfo {
+  "Module name (atom as string, e.g. 'mod_roster')"
+  name: String!
+  "Subset of relevant configuration options"
+  options: [ModuleOption!]!
+}
+
+"Information about a loaded service."
+type ServiceInfo {
+  "Service name (atom as string, e.g. 'service_domain_db')"
+  name: String!
+}
+
+"Global services and internal databases."
+type GlobalInfo {
+  "Loaded services"
+  services: [ServiceInfo!]!
+  "Internal databases configured"
+  internalDatabases: [String!]!
+}
+
+"Information about a host type."
+type HostTypeInfo {
+  "Host type name"
+  name: String!
+  "Loaded modules for this host type"
+  modules: [ModuleInfo!]!
+  "Authentication methods configured for this host type"
+  authMethods: [String!]!
 }

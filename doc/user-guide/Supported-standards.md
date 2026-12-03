@@ -1,4 +1,4 @@
-# Supported standards
+# Supported Standards
 
 * XMPP Core: [RFC 3920](https://tools.ietf.org/html/rfc3920),
 [RFC 6120](https://tools.ietf.org/html/rfc6120)
@@ -19,10 +19,8 @@
     [XEP-0124: Bidirectional-streams Over Synchronous HTTP (BOSH)](http://xmpp.org/extensions/xep-0124.html) and
     [XEP-0206: XMPP Over BOSH](http://xmpp.org/extensions/xep-0206.html)
     * [GraphQL API](../graphql-api/User-GraphQL.md)
-    * [REST API](../rest-api/Client-frontend.md) (deprecated)
 * Server/backend connections:
     * [GraphQL API](../graphql-api/Admin-GraphQL.md)
-    * [REST API](../rest-api/Administration-backend.md) (deprecated)
 * Configurable database backends:
     * Transient:
         * Mnesia
@@ -35,9 +33,7 @@
 
 ## Supported XEPs
 
-{%
-   include-markdown "./Supported-XEPs.md"
-%}
+--8<-- "user-guide/Supported-XEPs.md"
 
 ## Supported Open Extensions
 

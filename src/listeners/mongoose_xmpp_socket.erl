@@ -80,21 +80,27 @@
 -spec accept(mongoose_listener:transport_module(),
              mongoose_listener:connection_type(),
              ranch:ref(),
-             mongoose_listener:options()) -> socket().
+             mongoose_listener:options()) -> socket() | {error, term()}.
 accept(ranch_tcp, Type, Ref, LOpts) ->
-    {ok, Socket, ConnDetails} = mongoose_listener:read_connection_details(Ref, ranch_tcp, LOpts),
-    #{src_address := PeerIp, src_port := PeerPort} = ConnDetails,
-    SocketState = #ranch_tcp{socket = Socket, connection_type = Type,
-                             ranch_ref = Ref, ip = {PeerIp, PeerPort}},
-    activate(SocketState),
-    SocketState;
+    case mongoose_listener:read_connection_details(Ref, ranch_tcp, LOpts) of
+        {ok, Socket, #{src_address := PeerIp, src_port := PeerPort}} ->
+            SocketState = #ranch_tcp{socket = Socket, connection_type = Type,
+                                     ranch_ref = Ref, ip = {PeerIp, PeerPort}},
+            activate(SocketState),
+            SocketState;
+        {error, Reason} ->
+            {error, Reason}
+    end;
 accept(ranch_ssl, Type, Ref, LOpts) ->
-    {ok, Socket, ConnDetails} = mongoose_listener:read_connection_details(Ref, ranch_ssl, LOpts),
-    #{src_address := PeerIp, src_port := PeerPort} = ConnDetails,
-    SocketState = #ranch_ssl{socket = Socket, connection_type = Type,
-                             ranch_ref = Ref, ip = {PeerIp, PeerPort}},
-    activate(SocketState),
-    SocketState;
+    case mongoose_listener:read_connection_details(Ref, ranch_ssl, LOpts) of
+        {ok, Socket, #{src_address := PeerIp, src_port := PeerPort}} ->
+            SocketState = #ranch_ssl{socket = Socket, connection_type = Type,
+                                     ranch_ref = Ref, ip = {PeerIp, PeerPort}},
+            activate(SocketState),
+            SocketState;
+        {error, Reason} ->
+            {error, Reason}
+    end;
 accept(Module, Type, State, _LOpts) ->
     PeerIp = Module:peername(State),
     SocketState = #xmpp_socket{module = Module, state = State,
@@ -119,6 +125,7 @@ connect(#{ip_tuple := Addr, ip_version := Inet, port := Port, tls := false}, Opt
     end;
 connect(#{ip_tuple := Addr, ip_version := Inet, port := Port, tls := true}, Opts, Type, Timeout) ->
     SockOpts = socket_options(true, Inet, Opts),
+    % safe-ignore ssl:connect/4
     case ssl:connect(Addr, Port, SockOpts, Timeout) of
         {ok, Socket} ->
             SocketState = #ranch_ssl{socket = Socket, connection_type = Type,
@@ -151,9 +158,11 @@ tcp_to_tls(#ranch_tcp{socket = TcpSocket, connection_type = Type, ranch_ref = Re
     Ret = case Side of
         server ->
             SslOpts = just_tls:make_server_opts(TlsConfig),
+            % safe-ignore ssl:handshake/3
             ssl:handshake(TcpSocket, SslOpts, 5000);
         client ->
             SslOpts = just_tls:make_client_opts(TlsConfig),
+            % safe-ignore ssl:connect/3
             ssl:connect(TcpSocket, SslOpts, 5000)
     end,
     VerifyResults = just_tls:receive_verify_results(),
@@ -271,7 +280,6 @@ get_ip(#xmpp_socket{module = Module, state = State}) ->
       ConsumeSecret :: boolean(),
       ExportKeyMaterials :: binary() | [binary()].
 
--if(?OTP_RELEASE >= 27).
 is_channel_binding_supported(#ranch_ssl{}) ->
     true;
 is_channel_binding_supported(#ranch_tcp{}) ->
@@ -286,19 +294,3 @@ export_key_materials(#ranch_tcp{}, _, _, _, _) ->
 export_key_materials(#xmpp_socket{module = Module, state = State},
                      Labels, Contexts, WantedLengths, ConsumeSecret) ->
     Module:export_key_materials(State, Labels, Contexts, WantedLengths, ConsumeSecret).
--else.
-is_channel_binding_supported(#ranch_ssl{}) ->
-    false;
-is_channel_binding_supported(#ranch_tcp{}) ->
-    false;
-is_channel_binding_supported(#xmpp_socket{module = Module, state = State}) ->
-    Module:is_channel_binding_supported(State).
-
-export_key_materials(#ranch_tcp{}, _, _, _, _) ->
-    {error, undefined_tls_material};
-export_key_materials(#ranch_ssl{}, _, _, _, _) ->
-    {error, undefined_tls_material};
-export_key_materials(#xmpp_socket{module = Module, state = State},
-                     Labels, Contexts, WantedLengths, ConsumeSecret) ->
-    Module:export_key_materials(State, Labels, Contexts, WantedLengths, ConsumeSecret).
--endif.

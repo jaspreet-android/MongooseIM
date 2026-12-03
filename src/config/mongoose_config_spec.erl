@@ -8,6 +8,9 @@
          iqdisc/0,
          tls/1]).
 
+%% post-processing validation called from mongoose_config_parser
+-export([validate_backend_databases/1]).
+
 %% callbacks for the 'process' step
 -export([process_dynamic_domains/1,
          process_shapers/1,
@@ -590,14 +593,14 @@ outgoing_pool_connection(<<"redis">>) ->
                                        validate = port},
                  <<"database">> => #option{type = integer,
                                            validate = non_negative},
+                 <<"username">> => #option{type = string},
                  <<"password">> => #option{type = string},
                  <<"tls">> => tls([client])
                 },
        include = always,
        defaults = #{<<"host">> => "127.0.0.1",
                     <<"port">> => 6379,
-                    <<"database">> => 0,
-                    <<"password">> => ""}
+                    <<"database">> => 0}
       }.
 
 cassandra_server() ->
@@ -658,24 +661,33 @@ tls(common) ->
              defaults = #{<<"verify_mode">> => peer,
                           <<"disconnect_on_failure">> => true,
                           <<"crl_files">> => []},
-             process = fun validate_tls_options/1};
+             process = [fun validate_tls_compatibility/1,
+                        fun validate_tls_files/1]};
 tls(server) ->
     #section{items = #{<<"dhfile">> => #option{type = string, validate = filename},
+                       <<"client_renegotiation">> => #option{type = boolean},
+                       <<"partial_chain">> => #option{type = boolean},
                        <<"early_data">> => #option{type = boolean},
                        <<"session_tickets">> => #option{type = atom,
-                                                        validate = {enum, [stateless]}}}};
+                                                        validate = {enum, [stateless]}}},
+             defaults = #{<<"partial_chain">> => false}};
 tls(client) ->
     #section{items = #{<<"server_name_indication">> => server_name_indication()}};
 tls(xmpp) ->
     #section{items = #{<<"mode">> => #option{type = atom,
-                                             validate = {enum, [tls, starttls, starttls_required]}}},
-             defaults = #{<<"mode">> => starttls}
+                                             validate = {enum, [tls, starttls, starttls_required]}},
+                       <<"keep_secrets">> => #option{type = boolean}
+                      },
+             defaults = #{<<"mode">> => starttls,
+                          <<"keep_secrets">> => false}
             };
 %% For XMPP components:
 tls(xmpp_tls) ->
     #section{items = #{<<"mode">> => #option{type = atom,
-                                             validate = {enum, [tls, starttls, starttls_required]}}},
-             defaults = #{<<"mode">> => tls}
+                                             validate = {enum, [tls, starttls, starttls_required]}},
+                       <<"keep_secrets">> => #option{type = boolean}},
+             defaults = #{<<"mode">> => tls,
+                          <<"keep_secrets">> => false}
             }.
 
 server_name_indication() ->
@@ -700,9 +712,10 @@ services() ->
       }.
 
 configurable_services() ->
-    [service_mongoose_system_metrics,
+    [service_bosh,
+     service_traffic,
      service_domain_db,
-     service_translations].
+     service_mongoose_system_metrics].
 
 %% path: (host_config[].)modules
 modules() ->
@@ -719,31 +732,33 @@ configurable_modules() ->
     [mod_adhoc,
      mod_auth_token,
      mod_blocking,
-     mod_bosh,
+     mod_blocklist,
+     mod_broadcast,
      mod_cache_users,
      mod_caps,
      mod_carboncopy,
      mod_csi,
      mod_disco,
+     mod_domain_isolation,
      mod_event_pusher,
      mod_extdisco,
+     mod_external_filter,
      mod_fast_auth_token,
      mod_global_distrib,
      mod_http_upload,
      mod_inbox,
-     mod_jingle_sip,
      mod_keystore,
      mod_last,
      mod_mam,
      mod_muc,
      mod_muc_light,
-     mod_muc_log,
      mod_offline,
      mod_offline_chatmarkers,
      mod_ping,
      mod_privacy,
      mod_private,
      mod_pubsub,
+     mod_pubsub_old,
      mod_push_service_mongoosepush,
      mod_register,
      mod_roster,
@@ -753,8 +768,7 @@ configurable_modules() ->
      mod_stream_management,
      mod_time,
      mod_vcard,
-     mod_version,
-     mod_domain_isolation].
+     mod_version].
 
 %% path: (host_config[].)modules.*.iqdisc
 iqdisc() ->
@@ -934,7 +948,7 @@ process_dynamic_domains(Items) ->
                     Items;
                 {Methods, Modules} ->
                     error(#{what => dynamic_domains_not_supported,
-                            text => ("Dynamic modules not supported by the specified authentication "
+                            text => ("Dynamic domains not supported by the specified authentication "
                                      "methods and/or extension modules"),
                             unsupported_auth_methods => Methods,
                             unsupported_modules => Modules})
@@ -960,6 +974,54 @@ process_shapers(Items) ->
                     text => ("The configuration references undefined shapers. "
                              "You need to define them in the 'shaper' section."),
                     undefined_shapers => UndefinedShapers})
+    end.
+
+%% @doc Check that all backends requiring an internal database have it configured.
+%% Called from mongoose_config_parser after module/service dependency resolution.
+-spec validate_backend_databases([{mongoose_config:key(), mongoose_config:value()}]) -> ok.
+validate_backend_databases(Items) ->
+    InternalDBs = maps:keys(proplists:get_value(internal_databases, Items, #{})),
+    Backends = lists:flatmap(fun collect_backends/1, Items),
+    DisabledDBs = [cets, mnesia] -- InternalDBs,
+    case lists:filtermap(fun(Backend) -> filter_backend(Backend, DisabledDBs) end, Backends) of
+        [] ->
+            ok;
+        MissingInfos ->
+            error({config_error, "Some backends require internal databases that are not configured",
+                   [#{reason => backend_requires_internal_database,
+                      class => error,
+                      what => backend_requires_internal_database,
+                      text => "Add the required databases to the 'internal_databases' section.",
+                      missing => MissingInfos}]})
+    end.
+
+collect_backends({{modules, HT}, ModulesMap}) ->
+    lists:flatmap(
+      fun({Mod, Opts}) ->
+              BackendOpts = maps:with(gen_mod:backend_opts(Mod), Opts),
+              [{Mod, Key, Val, HT} || Key := Val <- BackendOpts]
+      end, maps:to_list(ModulesMap));
+collect_backends({services, ServicesMap}) ->
+    lists:filtermap(
+      fun({Service, #{backend := Val}}) -> {true, {Service, backend, Val, global}};
+         (_) -> false
+      end, maps:to_list(ServicesMap));
+collect_backends({Key, Value}) when Key =:= sm_backend;
+                                    Key =:= component_backend;
+                                    Key =:= s2s_backend ->
+    [{general, Key, Value, global}];
+collect_backends({{auth, HT}, AuthOpts}) ->
+    lists:filtermap(
+      fun({Method, #{backend := Val}}) -> {true, {Method, backend, Val, HT}};
+         (_) -> false
+      end, maps:to_list(maps:with(all_auth_methods(), AuthOpts)));
+collect_backends(_) ->
+    [].
+
+filter_backend({Source, Key, Backend, HT}, DisabledDBs) ->
+    maybe
+        true ?= lists:member(Backend, DisabledDBs),
+        {true,  #{source => Source, option => Key, backend => Backend, host_type => HT}}
     end.
 
 unsupported_auth_methods(KVs) ->
@@ -1030,6 +1092,7 @@ process_sasl_external(M) ->
     {mod, M}.
 
 process_sasl_mechanism(V) ->
+    % safe-ignore list_to_atom/1
     list_to_atom("cyrsasl_" ++ atom_to_list(V)).
 
 process_auth(Opts = #{methods := Methods}) ->
@@ -1080,6 +1143,8 @@ process_ldap_connection(ConnOpts = #{port := _}) -> ConnOpts;
 process_ldap_connection(ConnOpts = #{tls := _}) -> ConnOpts#{port => 636};
 process_ldap_connection(ConnOpts) -> ConnOpts#{port => 389}.
 
+%% Custom pool tags and extension keys in TOML are minted as atoms for the first time during startup.
+% safe-ignore binary_to_atom/2
 b2a(B) -> binary_to_atom(B, utf8).
 
 a2b(A) -> atom_to_binary(A, utf8).
@@ -1108,9 +1173,21 @@ ip_version(T) when tuple_size(T) =:= 8 -> inet6.
 process_infinity_as_zero(infinity) -> 0;
 process_infinity_as_zero(Num) -> Num.
 
+validate_tls_compatibility(#{versions := ['tlsv1.3']} = TLSOpts) ->
+    case lists:filter(fun(Key) -> maps:is_key(Key, TLSOpts) end, [client_renegotiation, dhfile]) of
+        [] ->
+            TLSOpts;
+        Incompatible ->
+            error(#{what => tlsv1_3_incompatible_options,
+                    text => ~"Incompatible options specified with only TLS 1.3 allowed.",
+                    options => Incompatible})
+    end;
+validate_tls_compatibility(TLSOpts) ->
+    TLSOpts.
+
 %% Validate that certfile and keyfile are separate files
 %% OTP 28.1+ doesn't allow concatenated certificate with private key
-validate_tls_options(TLSConfig) ->
+validate_tls_files(TLSConfig) ->
     case maps:is_key(certfile, TLSConfig) andalso not maps:is_key(keyfile, TLSConfig) of
         true ->
             error(#{what => tls_certfile_without_keyfile,

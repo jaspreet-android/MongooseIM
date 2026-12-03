@@ -28,7 +28,7 @@
 %%% @end
 %%%-------------------------------------------------------------------
 -module(mod_mam_pm).
--behavior(gen_mod).
+-behaviour(gen_mod).
 -behaviour(mongoose_module_metrics).
 %% ----------------------------------------------------------------------
 %% Exports
@@ -36,7 +36,6 @@
 %% Client API
 -export([delete_archive/1,
          archive_size/2,
-         archive_size_with_host_type/3,
          archive_id/2]).
 
 %% gen_mod handlers
@@ -64,7 +63,7 @@
 -export([archive_id_int/2]).
 
 -ignore_xref([archive_message_from_ct/1, archive_size/2,
-              archive_size_with_host_type/3, delete_archive/1]).
+              delete_archive/1]).
 
 -type host_type() :: mongooseim:host_type().
 
@@ -88,12 +87,6 @@ archive_size(Server, User)
   when is_binary(Server), is_binary(User) ->
     ArcJID = jid:make_bare(User, Server),
     HostType = jid_to_host_type(ArcJID),
-    ArcID = archive_id_int(HostType, ArcJID),
-    archive_size(HostType, ArcID, ArcJID).
-
--spec archive_size_with_host_type(host_type(), jid:server(), jid:user()) -> integer().
-archive_size_with_host_type(HostType, Server, User) ->
-    ArcJID = jid:make_bare(User, Server),
     ArcID = archive_id_int(HostType, ArcJID),
     archive_size(HostType, ArcID, ArcJID).
 
@@ -167,8 +160,9 @@ disco_local_features(Acc, _, _) ->
     {ok, Acc}.
 
 -spec disco_sm_features(mongoose_disco:feature_acc(),
-                        map(), map()) -> {ok, mongoose_disco:feature_acc()}.
-disco_sm_features(Acc = #{host_type := HostType, node := <<>>}, _, _) ->
+                        mongoose_disco:sm_params(), map()) -> {ok, mongoose_disco:feature_acc()}.
+disco_sm_features(Acc = #{host_type := HostType, node := <<>>},
+                  #{presence_subscribed := true}, _) ->
     {ok, mongoose_disco:add_features(mod_mam_utils:features(?MODULE, HostType), Acc)};
 disco_sm_features(Acc, _, _) ->
     {ok, Acc}.
@@ -489,7 +483,10 @@ handle_package(Dir, ReturnMessID,
             OriginID = mod_mam_utils:get_origin_id(Packet),
             case is_interesting(HostType, LocJID, RemJID, ArcID) of
                 true ->
-                    MessID = mod_mam_utils:get_or_generate_mam_id(Acc),
+                    {MessID, Stable} = case mongoose_acc:get(stable_stanza_id, value, undefined, Acc) of
+                                           undefined -> {mod_mam_utils:get_or_generate_mam_id(Acc), false};
+                                           V -> {V, true}
+                                       end,
                     IsGroupChat = mod_mam_utils:is_groupchat(MsgType),
                     Params = #{message_id => MessID,
                                archive_id => ArcID,
@@ -502,7 +499,7 @@ handle_package(Dir, ReturnMessID,
                                is_groupchat => IsGroupChat},
                     Result = archive_message(HostType, Params),
                     ExtMessId = return_external_message_id_if_ok(ReturnMessID, Result, MessID),
-                    {ExtMessId, return_acc_with_mam_id_if_configured(ExtMessId, HostType, Acc)};
+                    {ExtMessId, return_acc_with_mam_id_if_configured(ExtMessId, Stable, HostType, Acc)};
                 false ->
                     {undefined, Acc}
             end;
@@ -529,9 +526,11 @@ return_external_message_id_if_ok(true, ok, MessID) ->
 return_external_message_id_if_ok(_, _, _MessID) ->
     undefined.
 
-return_acc_with_mam_id_if_configured(undefined, _, Acc) ->
+return_acc_with_mam_id_if_configured(undefined, _, _, Acc) ->
     Acc;
-return_acc_with_mam_id_if_configured(ExtMessId, HostType, Acc) ->
+return_acc_with_mam_id_if_configured(_, true, _, Acc) ->
+    Acc;
+return_acc_with_mam_id_if_configured(ExtMessId, false, HostType, Acc) ->
     case gen_mod:get_module_opt(HostType, ?MODULE, same_mam_id_for_peers) of
         false -> mongoose_acc:set(mam, mam_id, ExtMessId, Acc);
         true -> mongoose_acc:set_permanent(mam, mam_id, ExtMessId, Acc)
@@ -680,27 +679,26 @@ handle_error_iq(_Host, Acc, _To, _Action, IQ) ->
 -spec return_action_not_allowed_error_iq(jlib:iq()) -> jlib:iq().
 return_action_not_allowed_error_iq(IQ) ->
     ErrorEl = jlib:stanza_errort(<<"">>, <<"cancel">>, <<"not-allowed">>,
-                                 <<"en">>, <<"The action is not allowed.">>),
+                                 <<"The action is not allowed.">>),
     IQ#iq{type = error, sub_el = [ErrorEl]}.
 
 -spec return_max_delay_reached_error_iq(jlib:iq()) -> jlib:iq().
 return_max_delay_reached_error_iq(IQ) ->
     %% Message not found.
-    ErrorEl = mongoose_xmpp_errors:resource_constraint(
-                 <<"en">>, <<"The action is cancelled because of flooding.">>),
+    ErrorEl = mongoose_xmpp_errors:resource_constraint(<<"The action is cancelled because of flooding.">>),
     IQ#iq{type = error, sub_el = [ErrorEl]}.
 
 -spec return_error_iq(jlib:iq(), Reason :: term()) -> {error, term(), jlib:iq()}.
 return_error_iq(IQ, {Reason, {stacktrace, _Stacktrace}}) ->
     return_error_iq(IQ, Reason);
 return_error_iq(IQ, timeout) ->
-    E = mongoose_xmpp_errors:service_unavailable(<<"en">>, <<"Timeout">>),
+    E = mongoose_xmpp_errors:service_unavailable(<<"Timeout">>),
     {error, timeout, IQ#iq{type = error, sub_el = [E]}};
 return_error_iq(IQ, invalid_stanza_id) ->
-    Text = mongoose_xmpp_errors:not_acceptable(<<"en">>, <<"Invalid stanza ID provided">>),
+    Text = mongoose_xmpp_errors:not_acceptable(<<"Invalid stanza ID provided">>),
     {error, invalid_stanza_id, IQ#iq{type = error, sub_el = [Text]}};
 return_error_iq(IQ, item_not_found) ->
-    Text = mongoose_xmpp_errors:item_not_found(<<"en">>, <<"Message with specified ID is not found">>),
+    Text = mongoose_xmpp_errors:item_not_found(<<"Message with specified ID is not found">>),
     {error, item_not_found, IQ#iq{type = error, sub_el = [Text]}};
 return_error_iq(IQ, not_implemented) ->
     {error, not_implemented, IQ#iq{type = error, sub_el = [mongoose_xmpp_errors:feature_not_implemented()]}};

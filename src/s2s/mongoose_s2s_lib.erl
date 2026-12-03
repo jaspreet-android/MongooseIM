@@ -31,17 +31,19 @@ make_from_to(#jid{lserver = FromServer}, #jid{lserver = ToServer}) ->
                           (string() | jid:lserver(), string) -> string() | false.
 domain_utf8_to_ascii(Domain, binary) ->
     Result = domain_utf8_to_ascii(Domain),
-    false =/= Result andalso list_to_binary(Result);
+    case Result of
+        false -> false;
+        _ -> list_to_binary(Result)
+    end;
 domain_utf8_to_ascii(Domain, string) ->
     domain_utf8_to_ascii(Domain).
 
 -spec domain_utf8_to_ascii(string() | jid:lserver()) -> string() | false.
 domain_utf8_to_ascii(Domain) ->
-    case catch idna:utf8_to_ascii(Domain) of
-        {'EXIT', _} ->
-            false;
-        AsciiDomain ->
-            AsciiDomain
+    try idna:utf8_to_ascii(Domain)
+    catch
+        _:_ ->
+            false
     end.
 
 -spec check_shared_secret(HostType, StoredSecretResult) -> ok | {update, NewSecret} when
@@ -175,10 +177,12 @@ is_service({FromServer, ToServer} = _FromTo) ->
         {ok, s2s} -> % bypass RFC 3920 10.3
             false;
         {error, not_found} ->
-            Hosts = ?MYHOSTS,
-            P = fun(ParentDomain) -> lists:member(ParentDomain, Hosts) end,
-            lists:any(P, parent_domains(ToServer))
+            lists:any(fun is_local_domain/1, parent_domains(ToServer))
     end.
+
+-spec is_local_domain(jid:lserver()) -> boolean().
+is_local_domain(Domain) ->
+    mongoose_domain_api:get_domain_host_type(Domain) =/= {error, not_found}.
 
 -spec parent_domains(jid:lserver()) -> [jid:lserver()].
 parent_domains(Domain) ->

@@ -3,14 +3,22 @@
 -include("mongoose_logger.hrl").
 
 -behaviour(supervisor).
+-behaviour(mongoose_instrument_probe).
+
 -export([start_link/3, init/1]).
 -ignore_xref([start_link/3]).
+
+% mongoose_instrument_probe
+-export([probe/3]).
 
 % API
 -export([start_pool/3, stop_pool/2]).
 -export([put_task/3, put_task/4, broadcast/3, broadcast_task/4]).
--ignore_xref([put_task/3, broadcast/3, broadcast_task/4]).
+-ignore_xref([put_task/3, broadcast/3, broadcast_task/4, pool_name/2, instrumentation/2]).
 -export([sync/2]).
+
+%% For testing
+-export([pool_name/2, instrumentation/2]).
 
 -type task() :: term().
 -type pool_id() :: atom(). % The subsystem, like 'pm_mam', or 'inbox'
@@ -108,7 +116,8 @@ start_link(HostType, PoolId, PoolOpts) ->
     Supervisor = sup_name(HostType, PoolId),
     supervisor:start_link({local, Supervisor}, ?MODULE, {HostType, PoolId, PoolOpts}).
 
--spec init({mongooseim:host_type(), pool_id(), pool_opts()}) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
+-spec init({mongooseim:host_type(), pool_id(), pool_opts()}) ->
+    {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
 init({HostType, PoolId, PoolOpts}) ->
     WPoolOpts = process_pool_opts(HostType, PoolId, PoolOpts),
     PoolName = gen_pool_name(HostType, PoolId),
@@ -125,6 +134,7 @@ init({HostType, PoolId, PoolOpts}) ->
 %%% internal callbacks
 -spec sup_name(mongooseim:host_type(), pool_id()) -> atom().
 sup_name(HostType, PoolId) ->
+    % safe-ignore list_to_atom/1
     list_to_atom(
       atom_to_list(PoolId) ++ "_sup_async_pool_" ++ binary_to_list(HostType)).
 
@@ -134,6 +144,7 @@ store_pool_name(HostType, PoolId, PoolName) ->
 
 -spec gen_pool_name(mongooseim:host_type(), pool_id()) -> pool_name().
 gen_pool_name(HostType, PoolId) ->
+    % safe-ignore list_to_atom/1
     list_to_atom(
       atom_to_list(PoolId) ++ "_async_pool_" ++ binary_to_list(HostType)).
 
@@ -176,4 +187,12 @@ instrumentation(HostType, PoolId) ->
     [{async_pool_flush, #{pool_id => PoolId, host_type => HostType},
       #{metrics => #{timed => spiral, batch => spiral}}},
      {async_pool_request, #{pool_id => PoolId, host_type => HostType},
-      #{metrics => #{count => spiral}}}].
+      #{metrics => #{count => spiral}}},
+     {async_pool_queue_lengths, #{pool_id => PoolId, host_type => HostType},
+      #{probe => #{module => ?MODULE}, metrics => #{total => gauge}}}].
+
+-spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels(), mongoose_instrument:extra()) ->
+    mongoose_instrument:measurements().
+probe(async_pool_queue_lengths, #{pool_id := PoolId, host_type := HostType}, _Extra) ->
+    PoolName = pool_name(HostType, PoolId),
+    #{total => mongoose_wpool:workers_queue_len(PoolName)}.

@@ -11,7 +11,7 @@
 -include("mongoose.hrl").
 -include("session.hrl").
 
--behavior(ejabberd_sm_backend).
+-behaviour(ejabberd_sm_backend).
 -export([init/1,
          get_sessions/0,
          get_sessions/1,
@@ -42,10 +42,7 @@ get_sessions() ->
     Keys = mongoose_redis:cmd(["KEYS", hash(<<"*">>)]),
     lists:flatmap(fun(K) ->
                           Sessions = mongoose_redis:cmd(["SMEMBERS", K]),
-                          lists:map(fun(S) ->
-                                            binary_to_term(S)
-                                    end,
-                                    Sessions)
+                          lists:map(fun decode_term/1, Sessions)
                   end, Keys).
 
 -spec get_sessions(jid:server()) -> [ejabberd_sm:session()].
@@ -53,46 +50,49 @@ get_sessions(Server) ->
     Keys = mongoose_redis:cmd(["KEYS", hash(Server)]),
     lists:flatmap(fun(K) ->
                           Sessions = mongoose_redis:cmd(["SMEMBERS", K]),
-                          lists:map(fun(S) ->
-                                            binary_to_term(S)
-                                    end,
-                                    Sessions)
+                          lists:map(fun decode_term/1, Sessions)
                   end, Keys).
 
 -spec get_sessions(jid:user(), jid:server()) -> [ejabberd_sm:session()].
 get_sessions(User, Server) ->
     Sessions = mongoose_redis:cmd(["SMEMBERS", hash(User, Server)]),
-
-    lists:map(fun(S) -> binary_to_term(S) end, Sessions).
+    lists:map(fun decode_term/1, Sessions).
 
 -spec get_sessions(jid:user(), jid:server(), jid:resource()
                   ) -> [ejabberd_sm:session()].
 get_sessions(User, Server, Resource) ->
     Sessions = mongoose_redis:cmd(["SMEMBERS", hash(User, Server, Resource)]),
-
-    lists:map(fun(S) -> binary_to_term(S) end, Sessions).
+    lists:map(fun decode_term/1, Sessions).
 
 -spec set_session(User :: jid:luser(),
                   Server :: jid:lserver(),
                   Resource :: jid:lresource(),
-                  Session :: ejabberd_sm:session()) -> ok | {error, term()}.
+                  Session :: #session{}) -> ok | {error, term()}.
 set_session(User, Server, Resource, Session) ->
     OldSessions = get_sessions(User, Server, Resource),
     Node = sid_to_node(Session#session.sid),
+    BSession = term_to_binary(Session),
+    AddCmds = [["SADD", hash(User, Server), BSession],
+               ["SADD", hash(User, Server, Resource), BSession]],
+    NodeCmd = ["SADD", n(Node), hash_v2(User, Server, Resource, Session#session.sid)],
     case lists:keysearch(Session#session.sid, #session.sid, OldSessions) of
         {value, OldSession} ->
             BOldSession = term_to_binary(OldSession),
-            BSession = term_to_binary(Session),
-            mongoose_redis:cmds([["SADD", n(Node), hash_v2(User, Server, Resource, Session#session.sid)],
-                                 ["SREM", hash(User, Server), BOldSession],
-                                 ["SREM", hash(User, Server, Resource), BOldSession],
-                                 ["SADD", hash(User, Server), BSession],
-                                 ["SADD", hash(User, Server, Resource), BSession]]);
+            RemoveCmds = [["SREM", hash(User, Server), BOldSession],
+                          ["SREM", hash(User, Server, Resource), BOldSession]],
+            cmds_to_result(mongoose_redis:cmds([NodeCmd | RemoveCmds ++ AddCmds]));
         false ->
-            BSession = term_to_binary(Session),
-            mongoose_redis:cmds([["SADD", n(Node), hash_v2(User, Server, Resource, Session#session.sid)],
-                                 ["SADD", hash(User, Server), BSession],
-                                 ["SADD", hash(User, Server, Resource), BSession]])
+            cmds_to_result(mongoose_redis:cmds([NodeCmd | AddCmds]))
+    end.
+
+cmds_to_result({error, Reason}) ->
+    {error, Reason};
+cmds_to_result(Results) when is_list(Results) ->
+    case lists:filter(fun({error, _}) -> true;
+                         (_) -> false
+                      end, Results) of
+        [] -> ok;
+        [FirstError | _] -> {error, FirstError}
     end.
 
 -spec delete_session(SID :: ejabberd_sm:sid(),
@@ -188,11 +188,17 @@ parse_session_key(<<"s5:", Rest/binary>>) ->
     [Server, Rest2] = binary:split(Rest1, <<":">>),
     [HexResource, BinarySID] = binary:split(Rest2, <<":">>),
     Resource = decode_resource(HexResource),
-    SID = binary_to_term(BinarySID),
+    SID = decode_term(BinarySID),
     {User, Server, Resource, SID};
 parse_session_key(<<"s4:", _/binary>> = Key) ->
     %% Old format: s4:User:Server:Resource:BinarySID (Resource may contain colons)
     [_, User, Server, Resource | SIDEncoded] = binary:split(Key, <<":">>, [global]),
     %% Add possible removed ":" from encoded SID
-    SID = binary_to_term(mongoose_bin:join(SIDEncoded, <<":">>)),
+    SID = decode_term(mongoose_bin:join(SIDEncoded, <<":">>)),
     {User, Server, Resource, SID}.
+
+%% Session terms contain Erlang Pids with node name atoms from other cluster nodes.
+-spec decode_term(binary()) -> term().
+decode_term(Bin) ->
+    % safe-ignore binary_to_term/1
+    binary_to_term(Bin).

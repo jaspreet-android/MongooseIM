@@ -16,17 +16,15 @@
 -module(connect_SUITE).
 
 -compile([export_all, nowarn_export_all]).
+-dialyzer({nowarn_function, connect_with_bad_xml/2}).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("escalus/include/escalus.hrl").
 -include_lib("escalus/include/escalus_xmlns.hrl").
+-include_lib("escalus/src/escalus_tcp.hrl").
 -include_lib("exml/include/exml.hrl").
 -include_lib("exml/include/exml_stream.hrl").
--include_lib("stdlib/include/ms_transform.hrl").
--define(assert_equal(E, V), (
-    [ct:fail("ASSERT EQUAL~n\tExpected ~p~n\tValue ~p~n", [(E), (V)])
-     || (E) =/= (V)])).
 -define(SECURE_USER, secure_joe).
 -define(CACERT_FILE, "priv/ssl/cacert.pem").
 -define(CERT_FILE, "priv/ssl/fake_cert.pem").
@@ -39,6 +37,7 @@
                              require_rpc_nodes/1,
                              rpc/4]).
 -import(domain_helper, [domain/0]).
+-import(config_parser_helper, [config/2]).
 
 %%--------------------------------------------------------------------
 %% Suite configuration
@@ -51,6 +50,7 @@ all() ->
         {group, incorrect_behaviors},
         {group, proxy_protocol},
         {group, disconnect},
+        {group, keep_secrets},
         %% these groups must be last, as they really... complicate configuration
         {group, just_tls}
     ].
@@ -66,6 +66,9 @@ groups() ->
                                          deny_pre_xmpp_1_0_stream,
                                          correct_features_are_advertised_for_optional_starttls]},
         {starttls_required, [], [{group, starttls_required_parallel}, metrics_test]},
+        {starttls_required_tlsv1_3, [parallel], protocol_test_cases_tlsv1_3()},
+        {starttls_required_renegotiation, [], [should_allow_renegotiation_with_tlsv1_2]},
+        {starttls_required_no_renegotiation, [], [should_not_allow_renegotiation_with_tlsv1_2]},
         {starttls_required_parallel, [parallel], [correct_features_are_advertised_for_required_starttls,
                                                   tls_authenticate,
                                                   bind_server_generated_resource,
@@ -76,6 +79,7 @@ groups() ->
         {tls, [parallel], auth_bind_pipelined_cases() ++
                           protocol_test_cases() ++
                           cipher_test_cases() ++ [should_fail_without_tls]},
+        {tls_no_renegotiation, [], [should_not_allow_renegotiation_with_tlsv1_2]},
         {verify_peer, [], [use_system_certs_when_no_cacertfile,
                            verify_peer_disconnects_when_client_has_no_cert,
                            verify_peer_ignores_when_client_has_no_cert]},
@@ -91,7 +95,9 @@ groups() ->
                                            close_connection_if_protocol_violation_after_authentication,
                                            close_connection_if_protocol_violation_after_binding]},
         {disconnect, [], [disconnect_inactive_tcp_connection_after_timeout]},
+        {keep_secrets, [], [log_tls_secrets]},
         {proxy_protocol, [parallel], [cannot_connect_without_proxy_header,
+                                      connect_with_local_proxy_header,
                                       connect_with_proxy_header]}
     ].
 
@@ -100,7 +106,11 @@ tls_groups()->
         {group, starttls_disabled},
         {group, starttls_optional},
         {group, starttls_required},
-        {group, tls}
+        {group, starttls_required_renegotiation},
+        {group, starttls_required_no_renegotiation},
+        {group, starttls_required_tlsv1_3},
+        {group, tls},
+        {group, tls_no_renegotiation}
     ].
 
 auth_bind_pipelined_cases() ->
@@ -114,7 +124,20 @@ protocol_test_cases() ->
         should_fail_with_sslv3,
         should_fail_with_tlsv1,
         should_fail_with_tlsv1_1,
-        should_pass_with_tlsv1_2
+        should_pass_with_tlsv1_2,
+        should_pass_with_tlsv1_3,
+        should_allow_renegotiation_with_tlsv1_2,
+        should_not_allow_renegotiation_with_tlsv1_3
+    ].
+
+protocol_test_cases_tlsv1_3() ->
+    [
+        should_fail_with_sslv3,
+        should_fail_with_tlsv1,
+        should_fail_with_tlsv1_1,
+        should_fail_with_tlsv1_2,
+        should_pass_with_tlsv1_3,
+        should_not_allow_renegotiation_with_tlsv1_3
     ].
 
 cipher_test_cases() ->
@@ -155,38 +178,62 @@ end_per_suite(Config) ->
     escalus:end_per_suite(Config).
 
 init_per_group(starttls_optional, Config) ->
-    configure_c2s_listener(Config, #{tls => tls_opts(starttls, Config)}),
+    configure_c2s_listener(Config, #{tls => tls_opts(#{mode => starttls})}),
     Config;
 init_per_group(session_replacement, Config) ->
-    configure_c2s_listener(Config, #{tls => tls_opts(starttls, Config)}),
+    configure_c2s_listener(Config, #{tls => tls_opts(#{mode => starttls})}),
     Config;
 init_per_group(starttls_required, Config) ->
-    configure_c2s_listener(Config, #{tls => tls_opts(starttls_required, Config)}),
+    configure_c2s_listener(Config, #{tls => tls_opts(#{mode => starttls_required})}),
+    Config;
+init_per_group(starttls_required_renegotiation, Config) ->
+    TLSOpts = tls_opts(#{mode => starttls_required, client_renegotiation => true}),
+    configure_c2s_listener(Config, #{tls => TLSOpts}),
+    Config;
+init_per_group(starttls_required_no_renegotiation, Config) ->
+    TLSOpts = tls_opts(#{mode => starttls_required, client_renegotiation => false}),
+    configure_c2s_listener(Config, #{tls => TLSOpts}),
+    Config;
+init_per_group(starttls_required_tlsv1_3, Config) ->
+    TLSOpts = tls_opts(#{mode => starttls_required, versions => ['tlsv1.3']}, [dhfile]),
+    configure_c2s_listener(Config, #{tls => TLSOpts}),
     Config;
 init_per_group(starttls_disabled, Config) ->
     configure_c2s_listener(Config, #{}, [tls]),
     Config;
 init_per_group(tls, Config) ->
-    configure_c2s_listener(Config, #{tls => tls_opts(tls, Config)}),
-    Users = proplists:get_value(escalus_users, Config, []),
-    JoeSpec = lists:keydelete(starttls, 1, proplists:get_value(?SECURE_USER, Users)),
-    JoeSpec2 = {?SECURE_USER, lists:keystore(ssl, 1, JoeSpec, {ssl, true})},
-    NewUsers = lists:keystore(?SECURE_USER, 1, Users, JoeSpec2),
-    Config2 = lists:keystore(escalus_users, 1, Config, {escalus_users, NewUsers}),
-    [{c2s_port, ct:get_config({hosts, mim, c2s_port})} | Config2];
-init_per_group(just_tls, Config)->
-    [{tls_module, just_tls} | Config];
+    configure_c2s_listener(Config, #{tls => tls_opts(#{mode => tls})}),
+    [{c2s_port, ct:get_config({hosts, mim, c2s_port})} | set_up_tls_user(Config)];
+init_per_group(tls_no_renegotiation, Config) ->
+    TLSOpts = tls_opts(#{mode => tls, client_renegotiation => false}),
+    configure_c2s_listener(Config, #{tls => TLSOpts}),
+    set_up_tls_user(Config);
 init_per_group(proxy_protocol, Config) ->
     configure_c2s_listener(Config, #{proxy_protocol => true}),
     Config;
 init_per_group(disconnect, Config) ->
     configure_c2s_listener(Config, #{state_timeout => 100}),
     Config;
+init_per_group(keep_secrets, Config) ->
+    TlsOpts = tls_opts(#{mode => starttls_required, keep_secrets => true}),
+    configure_c2s_listener(Config, #{tls => TlsOpts}),
+    SslKeylog = filename:join(path_helper:ct_run_dir(Config), "sslkeylog.txt"),
+    rpc(mim(), os, putenv, ["SSLKEYLOGFILE", SslKeylog]),
+    [{sslkeylog, SslKeylog} | Config];
 init_per_group(verify_peer, Config) ->
     Config;
 init_per_group(_, Config) ->
     Config.
 
+set_up_tls_user(Config) ->
+    Users = proplists:get_value(escalus_users, Config, []),
+    JoeSpec = lists:keydelete(starttls, 1, proplists:get_value(?SECURE_USER, Users)),
+    JoeSpec2 = {?SECURE_USER, lists:keystore(ssl, 1, JoeSpec, {ssl, true})},
+    NewUsers = lists:keystore(?SECURE_USER, 1, Users, JoeSpec2),
+    lists:keystore(escalus_users, 1, Config, {escalus_users, NewUsers}).
+
+end_per_group(keep_secrets, _Config) ->
+    rpc(mim(), os, unsetenv, ["SSLKEYLOGFILE"]);
 end_per_group(_, _Config) ->
     ok.
 
@@ -215,8 +262,8 @@ end_per_testcase(replaced_session_cannot_terminate_different_nodes = CaseName, C
     escalus:end_per_testcase(CaseName, Config);
 end_per_testcase(verify_peer_disconnects_when_client_has_no_cert, Config) ->
     mongoose_helper:restore_config(Config),
-    catch escalus_event:stop(Config),
-    catch escalus_cleaner:stop(Config);
+    try escalus_event:stop(Config) catch _:_ -> ok end,
+    try escalus_cleaner:stop(Config) catch _:_ -> ok end;
 end_per_testcase(CaseName, Config) ->
     mongoose_helper:restore_config(Config),
     escalus:end_per_testcase(CaseName, Config).
@@ -225,9 +272,8 @@ end_per_testcase(CaseName, Config) ->
 %% Tests
 %%--------------------------------------------------------------------
 
-use_system_certs_when_no_cacertfile(Config) ->
-    Opts0 = tls_opts(starttls_required, Config),
-    Opts = maps:remove(cacertfile, Opts0#{verify_mode => peer}),
+use_system_certs_when_no_cacertfile(_Config) ->
+    Opts = tls_opts(#{mode => starttls_required, verify_mode => peer}, [cacertfile]),
     ?assertNot(maps:is_key(cacerts, Opts)),
     ?assertNot(maps:is_key(cacertfile, Opts)),
     ServerOpts = rpc(mim(), just_tls, make_server_opts, [Opts]),
@@ -243,11 +289,9 @@ use_system_certs_when_no_cacertfile(Config) ->
 
 verify_peer_disconnects_when_client_has_no_cert(Config) ->
     logger_ct_backend:capture(error),
-    %% Server disconnects only when `disconnect_on_failure` is set to `true`.
-    %% It is true by default, so we make sure `disconnect_on_failure` is not in config.
-    %% `verify_mode` needs to be set to `peer`.
-    ServerTLSOpts0 = tls_opts(starttls_required, Config),
-    ServerTLSOpts = maps:remove(disconnect_on_failure, ServerTLSOpts0#{verify_mode => peer}),
+    %% With verify_mode = peer, the default disconnect_on_failure = true
+    %% causes the server to reject clients without a certificate.
+    ServerTLSOpts = tls_opts(#{mode => starttls_required, verify_mode => peer}),
     configure_c2s_listener(Config, #{tls => ServerTLSOpts}),
     process_flag(trap_exit, true),
     UserSpec0 = escalus_users:get_userspec(Config, ?SECURE_USER),
@@ -268,8 +312,7 @@ verify_peer_disconnects_when_client_has_no_cert(Config) ->
 
 verify_peer_ignores_when_client_has_no_cert(Config) ->
     %% Server bypasses TLS client cert verification when `disconnect_on_failure` is set to `false`.
-    ServerTLSOpts0 = tls_opts(starttls_required, Config),
-    ServerTLSOpts = ServerTLSOpts0#{disconnect_on_failure => false},
+    ServerTLSOpts = tls_opts(#{mode => starttls_required, disconnect_on_failure => false}),
     configure_c2s_listener(Config, #{tls => ServerTLSOpts}),
     process_flag(trap_exit, true),
     UserSpec0 = escalus_users:get_userspec(Config, ?SECURE_USER),
@@ -354,6 +397,9 @@ should_fail_with_tlsv1(Config) ->
 should_fail_with_tlsv1_1(Config) ->
     should_fail_with(Config, 'tlsv1.1').
 
+should_fail_with_tlsv1_2(Config) ->
+    should_fail_with(Config, 'tlsv1.2').
+
 should_fail_with(Config, Protocol) ->
     logger_ct_backend:capture(error),
     %% Connection process is spawned with a link so besides the crash itself,
@@ -394,6 +440,30 @@ should_fail_without_tls(Config) ->
     end,
     ?assertEqual([], logger_ct_backend:recv(fun(_, _Msg) -> true end)).
 
+should_allow_renegotiation_with_tlsv1_2(Config) ->
+    test_renegotiation(Config, 'tlsv1.2', ok).
+
+should_not_allow_renegotiation_with_tlsv1_2(Config) ->
+    test_renegotiation(Config, 'tlsv1.2', {error, renegotiation_rejected}).
+
+should_not_allow_renegotiation_with_tlsv1_3(Config) ->
+    test_renegotiation(Config, 'tlsv1.3', {error, notsup}).
+
+test_renegotiation(Config, TLSVersion, ExpectedResult) ->
+    UserSpec0 = escalus_fresh:create_fresh_user(Config, ?SECURE_USER),
+    UserSpec1 = set_secure_connection_protocol(UserSpec0, TLSVersion),
+    Renegotiate = fun(Client, Features) ->
+                          renegotiate_tls(Client, Features, ExpectedResult)
+                  end,
+    Steps = [start_stream, stream_features, maybe_use_ssl, Renegotiate, authenticate],
+    {ok, Client, _} = escalus_connection:start(UserSpec1, Steps),
+    escalus_connection:stop(Client).
+
+renegotiate_tls(#client{module = escalus_tcp, rcv_pid = Pid} = Client, Features, ExpectedResult) ->
+    #state{socket = Socket, ssl = true} = sys:get_state(Pid),
+    ?assertEqual(ExpectedResult, ssl:renegotiate(Socket)),
+    {Client, Features}.
+
 should_pass_with_tlsv1_2(Config) ->
     UserSpec0 = escalus_fresh:create_fresh_user(Config, ?SECURE_USER),
     UserSpec1 = set_secure_connection_protocol(UserSpec0, 'tlsv1.2'),
@@ -403,6 +473,12 @@ should_pass_with_tlsv1_2(Config) ->
 
     %% THEN
     ?assertMatch({ok, _, _}, Result).
+
+should_pass_with_tlsv1_3(Config) ->
+    UserSpec0 = escalus_fresh:create_fresh_user(Config, ?SECURE_USER),
+    UserSpec1 = set_secure_connection_protocol(UserSpec0, 'tlsv1.3'),
+    {ok, Client, _} = escalus_connection:start(UserSpec1),
+    escalus_connection:stop(Client).
 
 should_fail_to_authenticate_without_starttls(Config) ->
     %% GIVEN
@@ -419,7 +495,7 @@ should_fail_to_authenticate_without_starttls(Config) ->
     catch
         throw:{auth_failed, User, AuthReply} ->
             ?assertEqual(UserName, User),
-            escalus:assert(is_stream_error, [<<"policy-violation">>,
+            escalus:assert(is_stream_error, [<<"encryption-required">>,
                                              <<"Use of STARTTLS required">>],
                            AuthReply)
     end.
@@ -454,7 +530,7 @@ correct_features_are_advertised_for_optional_starttls(Config) ->
              stream_features,
              {?MODULE, verify_features_with_optional_starttls},
              maybe_use_ssl,
-             {?MODULE, verify_features_without_starttls},
+             {?MODULE, verify_features_with_optional_starttls_post},
              authenticate],
     escalus_connection:start(UserSpec ++ [{ssl_opts, [{verify, verify_none}]}], Steps).
 
@@ -464,7 +540,7 @@ correct_features_are_advertised_for_required_starttls(Config) ->
              stream_features,
              {?MODULE, verify_features_with_required_starttls},
              maybe_use_ssl,
-             {?MODULE, verify_features_without_starttls},
+             {?MODULE, verify_features_with_optional_starttls_post},
              authenticate],
     escalus_connection:start(UserSpec ++ [{ssl_opts, [{verify, verify_none}]}], Steps).
 
@@ -476,6 +552,18 @@ verify_features_without_starttls(Conn, Features) ->
 verify_features_with_optional_starttls(Conn, Features) ->
     ?assertEqual({starttls, true}, get_feature(starttls, Features)),
     ?assertMatch({sasl_mechanisms, [_|_]}, get_feature(sasl_mechanisms, Features)),
+    {Conn, Features}.
+
+verify_features_with_optional_starttls_post(Conn, Features) ->
+    ?assertEqual({starttls, false}, get_feature(starttls, Features)),
+    {sasl_mechanisms, Mechanisms} = get_feature(sasl_mechanisms, Features),
+    case lists:any(fun(M) -> re:run(M, "-PLUS$") /= nomatch end, Mechanisms) of
+        true ->
+            ?assertEqual({sasl_channel_bindings, [<<"tls-exporter">>]},
+                         get_feature(sasl_channel_bindings, Features));
+        false ->
+            ok
+    end,
     {Conn, Features}.
 
 verify_features_with_required_starttls(Conn, Features) ->
@@ -511,6 +599,21 @@ metrics_test(Config) ->
                                                (#{time := Time}) -> Time > 0 end)
      || {Event, Label} <- instrumentation_events(),
         Event =/= c2s_message_processed].
+
+log_tls_secrets(Config) ->
+    UserSpec = escalus_fresh:freshen_spec(Config, ?SECURE_USER),
+    Steps = [start_stream,
+             stream_features,
+             maybe_use_ssl,
+             authenticate],
+    escalus_connection:start(UserSpec ++ [{ssl_opts, [{verify, verify_none}]}], Steps),
+    SslKeylog = proplists:get_value(sslkeylog, Config),
+    {ok, Content} = file:read_file(SslKeylog),
+    [?assertNotEqual(nomatch, binary:match(Content, K))
+     || K <- [<<"CLIENT_HANDSHAKE_TRAFFIC_SECRET">>,
+              <<"CLIENT_TRAFFIC_SECRET_0">>,
+              <<"SERVER_HANDSHAKE_TRAFFIC_SECRET">>,
+              <<"SERVER_TRAFFIC_SECRET_0">>]].
 
 tls_authenticate(Config) ->
     %% Given
@@ -578,7 +681,7 @@ auth_bind_pipelined_starttls_skipped_error(Config) ->
 
     %% Auth response
     AuthResponse = escalus_connection:get_stanza(Conn, auth_response),
-    escalus:assert(is_stream_error, [<<"policy-violation">>, <<"Use of STARTTLS required">>],
+    escalus:assert(is_stream_error, [<<"encryption-required">>, <<"Use of STARTTLS required">>],
                    AuthResponse).
 
 bind_server_generated_resource(Config) ->
@@ -695,10 +798,7 @@ close_connection_if_service_type_is_hidden(_Config) ->
     % GIVEN the option to hide service name is enabled
     % WHEN we send non-XMPP payload
     % THEN connection is closed without any response from the server
-    FailIfAnyDataReturned = fun(Reply) ->
-                                    ct:fail({unexpected_data, Reply})
-                            end,
-    Connection = escalus_tcp:connect(#{ on_reply => FailIfAnyDataReturned }),
+    Connection = escalus_tcp:connect(#{ on_reply => fun fail_if_ran/1 }),
     Ref = monitor(process, Connection),
     escalus_tcp:send(Connection, <<"malformed">>),
     receive
@@ -707,6 +807,10 @@ close_connection_if_service_type_is_hidden(_Config) ->
         5000 ->
             ct:fail(connection_not_closed)
     end.
+
+-spec fail_if_ran(term()) -> no_return().
+fail_if_ran(Reply) ->
+    ct:fail({unexpected_data, Reply}).
 
 close_connection_if_start_stream_duplicated(Config) ->
     close_connection_if_protocol_violation(Config, [start_stream, stream_features]).
@@ -731,17 +835,18 @@ disconnect_inactive_tcp_connection_after_timeout(Config) ->
     UserSpec = escalus_users:get_userspec(Config, alice),
     % connect w/o sending any XMPP data
     Conn = escalus_connection:connect(UserSpec),
-    [Start, Error, _End] = escalus:wait_for_stanzas(Conn, 3),
+    [Start, Error, End] = escalus:wait_for_stanzas(Conn, 3),
     escalus:assert(is_stream_error, [<<"connection-timeout">>, <<>>], Error),
     escalus:assert(is_stream_start, Start),
-    escalus_connection:stop(Conn).
+    escalus:assert(is_stream_end, End),
+    true = escalus_connection:wait_for_close(Conn).
 
 cannot_connect_with_proxy_header(Config) ->
     %% GIVEN proxy protocol is disabled
     UserSpec = escalus_users:get_userspec(Config, alice),
 
     %% WHEN
-    ConnectionSteps = [{?MODULE, send_proxy_header}, start_stream],
+    ConnectionSteps = [{mongoose_helper, send_proxy_header}, start_stream],
     {ok, ConnResult, _} = escalus_connection:start(UserSpec, ConnectionSteps),
 
     StreamError = escalus:wait_for_stanza(ConnResult),
@@ -758,12 +863,26 @@ cannot_connect_without_proxy_header(Config) ->
     %% THEN
     ?assertMatch({error, {connection_step_failed, _, _}}, ConnResult).
 
+connect_with_local_proxy_header(Config) ->
+    %% GIVEN proxy protocol is enabled
+    UserSpec = [{resource, ~"local_proxy"} | escalus_users:get_userspec(Config, alice)],
+
+    %% WHEN a v2 LOCAL header arrives, as sent by a proxy's own health check
+    ConnectionSteps = [{mongoose_helper, send_local_proxy_header}, start_stream, stream_features,
+                       authenticate, bind, session],
+    {ok, Conn, _Features} = escalus_connection:start(UserSpec, ConnectionSteps),
+
+    %% THEN the real connection endpoints are used, as the header relays none
+    SessionInfo = mongoose_helper:get_session_info(mim(), Conn),
+    ?assertMatch({{127, 0, 0, 1}, _}, maps:get(ip, SessionInfo)),
+    escalus_connection:stop(Conn).
+
 connect_with_proxy_header(Config) ->
     %% GIVEN proxy protocol is enabled
     UserSpec = escalus_users:get_userspec(Config, alice),
 
     %% WHEN
-    ConnectionSteps = [{?MODULE, send_proxy_header}, start_stream, stream_features,
+    ConnectionSteps = [{mongoose_helper, send_proxy_header}, start_stream, stream_features,
                        authenticate, bind, session],
     {ok, Conn, _Features} = escalus_connection:start(UserSpec, ConnectionSteps),
     % make sure the session is present
@@ -772,7 +891,7 @@ connect_with_proxy_header(Config) ->
 
     %% THEN
     SessionInfo = mongoose_helper:get_session_info(mim(), Conn),
-    #{src_address := IPAddr, src_port := Port} = proxy_info(),
+    #{src_address := IPAddr, src_port := Port} = mongoose_helper:proxy_info(),
     ?assertMatch({IPAddr, Port}, maps:get(ip, SessionInfo)),
     escalus_connection:stop(Conn).
 
@@ -837,11 +956,14 @@ configure_c2s_listener(Config, ExtraC2SOpts, RemovedC2SKeys) ->
     ct:pal("C2S listener: ~p", [NewC2SListener]),
     mongoose_helper:restart_listener(mim(), NewC2SListener).
 
-tls_opts(Mode, Config) ->
-    ExtraOpts = #{mode => Mode, verify_mode => none,
-                  cacertfile => ?CACERT_FILE, certfile => ?CERT_FILE, keyfile => ?KEY_FILE,
-                  dhfile => ?DH_FILE},
-    maps:merge(config_parser_helper:default_xmpp_tls(), ExtraOpts).
+tls_opts(ExtraOpts) ->
+    tls_opts(ExtraOpts, []).
+
+tls_opts(ExtraOpts, RemovedKeys) ->
+    Opts = #{verify_mode => none,
+             cacertfile => ?CACERT_FILE, certfile => ?CERT_FILE, keyfile => ?KEY_FILE,
+             dhfile => ?DH_FILE},
+    config([listen, c2s, tls], maps:merge(maps:without(RemovedKeys, Opts), ExtraOpts)).
 
 set_secure_connection_protocol(UserSpec, Version) ->
     [{ssl_opts, [{versions, [Version]}, {verify, verify_none}]} | UserSpec].
@@ -889,24 +1011,9 @@ pipeline_connect(UserSpec) ->
     Bind = escalus_stanza:bind(<<?MODULE_STRING "_resource">>),
     Session = escalus_stanza:session(),
 
-    escalus_connection:send(Conn, [Stream, Auth, Stream, Bind, Session]),
+    lists:foreach(fun(Stanza) -> escalus_connection:send(Conn, Stanza) end,
+                  [Stream, Auth, Stream, Bind, Session]),
     Conn.
-
-send_proxy_header(Conn, UnusedFeatures) ->
-    Header = ranch_proxy_header:header(proxy_info()),
-    escalus_connection:send_raw(Conn, iolist_to_binary(Header)),
-    {Conn, UnusedFeatures}.
-
-proxy_info() ->
-    #{version => 2,
-      command => proxy,
-      transport_family => ipv4,
-      transport_protocol => stream,
-      src_address => {1, 2, 3, 4},
-      src_port => 444,
-      dest_address => {192, 168, 0, 1},
-      dest_port => 443
-     }.
 
 instrumentation_events() ->
     C2sGenericEvents =

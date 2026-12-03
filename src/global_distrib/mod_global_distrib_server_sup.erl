@@ -83,8 +83,14 @@ start_pool(Supervisor, Endpoint, Server, #{connections_per_endpoint := PoolSize}
       type => supervisor,
       modules => dynamic
      },
-    {ok, PoolPid} = supervisor:start_child(Supervisor, PoolSpec),
-    {ok, PoolRef, PoolPid}.
+    case supervisor:start_child(Supervisor, PoolSpec) of
+        {ok, PoolPid} ->
+            {ok, PoolRef, PoolPid};
+        {ok, PoolPid, _Info} ->
+            {ok, PoolRef, PoolPid};
+        {error, Reason} ->
+            {error, Reason}
+    end.
 
 -spec stop_pool(Supervisor :: pid(), Endpoint :: mod_global_distrib_utils:endpoint()) ->
     ok | {error, any()}.
@@ -115,4 +121,5 @@ init([Server]) ->
 
 -spec endpoint_to_atom(mod_global_distrib_utils:endpoint()) -> atom().
 endpoint_to_atom({IP, Port}) ->
+    % safe-ignore list_to_atom/1
     list_to_atom(inet:ntoa(IP) ++ "_" ++ integer_to_list(Port)).

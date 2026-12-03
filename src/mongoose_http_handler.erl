@@ -52,8 +52,10 @@ common_handler_config_spec() ->
              required = [<<"host">>, <<"path">>],
              process = fun ?MODULE:process_config/2}.
 
+%% The atom exists, because 'validate_keys = module' has already loaded the handler module
 process_config([item, HandlerType | _], Opts) ->
-    Opts#{module => binary_to_atom(HandlerType)}.
+    Module = binary_to_existing_atom(HandlerType),
+    Opts#{module => Module}.
 
 %% @doc Return the list of Cowboy routes for the specified handler configuration.
 %% Cowboy will search for a matching Host, then for a matching Path. If no Path matches,
@@ -82,12 +84,10 @@ add_handler_routes(#{host := Host, path := Path, module := Module} = HandlerOpts
 cowboy_host("_") -> '_';
 cowboy_host(Host) -> Host.
 
-%% @doc All handlers implementing config_spec/0 are listed here
+%% @doc Only the handlers implementing config_spec/0 are listed here
 configurable_handler_modules() ->
-    [mod_websockets,
-     mongoose_client_api,
-     mongoose_admin_api,
-     mongoose_graphql_handler].
+    [mongoose_graphql_handler,
+     mongoose_websocket_handler].
 
 %% @doc Call instrumentation for a module of `mongoose_http_handler' behaviour
 -spec instrumentation(module()) -> [mongoose_instrument:spec()].

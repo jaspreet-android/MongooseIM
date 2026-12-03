@@ -36,7 +36,6 @@
 
 -import(mongoose_config_parser_toml, [extract_errors/1]).
 -import(config_parser_helper, [mod_event_pusher_http_handler/0,
-                               default_xmpp_tls/0,
                                mod_config/2, default_mod_config/1,
                                config/2, default_config/1]).
 
@@ -93,11 +92,10 @@ groups() ->
                            listen_http,
                            listen_http_tls,
                            listen_http_transport,
+                           listen_http_protocol,
                            listen_http_handlers_invalid,
                            listen_http_handlers_bosh,
-                           listen_http_handlers_websockets,
-                           listen_http_handlers_client_api,
-                           listen_http_handlers_admin_api,
+                           listen_http_handlers_websocket,
                            listen_http_handlers_graphql]},
      {auth, [parallel], [auth_methods,
                          auth_password,
@@ -148,7 +146,12 @@ groups() ->
                          pool_ldap,
                          pool_ldap_connection,
                          pool_ldap_connection_tls]},
-     {internal_databases, [parallel], [internal_database_cets]},
+     {internal_databases, [parallel], [internal_database_cets,
+                                       module_backend_requires_internal_db,
+                                       global_backend_requires_internal_db,
+                                       service_backend_requires_internal_db,
+                                       auth_backend_requires_internal_db,
+                                       valid_backend_configuration]},
      {shaper_acl_access, [parallel], [shaper,
                                       acl,
                                       acl_merge_host_and_global,
@@ -173,12 +176,13 @@ groups() ->
                             mod_auth_token,
                             mod_fast_auth_token,
                             mod_blocking,
-                            mod_bosh,
+                            mod_broadcast,
                             mod_caps,
                             mod_cache_users,
                             mod_carboncopy,
                             mod_csi,
                             mod_disco,
+                            mod_external_filter,
                             mod_inbox,
                             mod_global_distrib,
                             mod_global_distrib_connections,
@@ -190,12 +194,12 @@ groups() ->
                             mod_global_distrib_bounce,
                             mod_event_pusher_sns,
                             mod_event_pusher_push,
+                            mod_event_pusher_push_rules,
                             mod_event_pusher_http,
                             mod_event_pusher_rabbit,
                             mod_extdisco,
                             mod_http_upload,
                             mod_http_upload_s3,
-                            mod_jingle_sip,
                             mod_keystore,
                             mod_keystore_keys,
                             mod_last,
@@ -205,8 +209,6 @@ groups() ->
                             mod_muc,
                             mod_muc_default_room,
                             mod_muc_default_room_affiliations,
-                            mod_muc_log,
-                            mod_muc_log_top_link,
                             mod_muc_light,
                             mod_muc_light_config_schema,
                             mod_offline,
@@ -215,8 +217,9 @@ groups() ->
                             mod_privacy,
                             mod_private,
                             mod_pubsub,
-                            mod_pubsub_pep_mapping,
-                            mod_pubsub_default_node_config,
+                            mod_pubsub_old,
+                            mod_pubsub_old_pep_mapping,
+                            mod_pubsub_old_default_node_config,
                             mod_push_service_mongoosepush,
                             mod_register,
                             mod_roster,
@@ -234,7 +237,8 @@ groups() ->
                             mod_version,
                             modules_without_config,
                             incorrect_module]},
-     {services, [parallel], [service_domain_db,
+     {services, [parallel], [service_bosh,
+                             service_domain_db,
                              service_mongoose_system_metrics]},
      {instrumentation, [parallel], [instrumentation,
                                     instrumentation_exometer,
@@ -308,12 +312,19 @@ supported_features(_Config) ->
     Gen = #{<<"general">> => #{<<"host_types">> => [<<"type1">>, <<"type2">>]}},
     Auth = #{<<"auth">> => #{<<"internal">> => #{}}},
     Mod = #{<<"modules">> => #{<<"mod_amp">> => #{}}},
+    PushService = #{<<"modules">> => #{<<"mod_push_service_mongoosepush">> => #{}}},
     ?cfg([{auth, <<"type1">>}, methods], [internal], maps:merge(Gen, Auth)),
     ?cfg([{auth, <<"type1">>}, methods], [internal],
          Gen#{<<"host_config">> => [Auth#{<<"host_type">> => <<"type1">>}]}),
     ?cfg([{modules, <<"type1">>}, mod_amp], #{}, maps:merge(Gen, Mod)),
     ?cfg([{modules, <<"type1">>}, mod_amp], #{},
-          Gen#{<<"host_config">> => [Mod#{<<"host_type">> => <<"type1">>}]}).
+        Gen#{<<"host_config">> => [Mod#{<<"host_type">> => <<"type1">>}]}),
+    ?cfg([{modules, <<"type1">>}, mod_push_service_mongoosepush],
+        config_parser_helper:default_mod_config(mod_push_service_mongoosepush),
+        maps:merge(Gen, PushService)),
+    ?cfg([{modules, <<"type1">>}, mod_push_service_mongoosepush],
+        config_parser_helper:default_mod_config(mod_push_service_mongoosepush),
+        Gen#{<<"host_config">> => [PushService#{<<"host_type">> => <<"type1">>}]}).
 
 unsupported_features(_Config) ->
     % ejabberd_auth_http and mod_test are mocked and they don't support dynamic domains
@@ -400,14 +411,16 @@ language(_Config) ->
 sm_backend(_Config) ->
     ?cfg(sm_backend, mnesia, #{}), % default
     ?cfg(sm_backend, mnesia, #{<<"general">> => #{<<"sm_backend">> => <<"mnesia">>}}),
-    ?cfg(sm_backend, cets, #{<<"general">> => #{<<"sm_backend">> => <<"cets">>}}),
+    ?cfg(sm_backend, cets, #{<<"general">> => #{<<"sm_backend">> => <<"cets">>},
+                             <<"internal_databases">> => #{<<"cets">> => #{}, <<"mnesia">> => #{}}}),
     ?cfg(sm_backend, redis, #{<<"general">> => #{<<"sm_backend">> => <<"redis">>}}),
     ?err(#{<<"general">> => #{<<"sm_backend">> => <<"amnesia">>}}).
 
 component_backend(_Config) ->
     ?cfg(component_backend, mnesia, #{}), % default
     ?cfg(component_backend, mnesia, #{<<"general">> => #{<<"component_backend">> => <<"mnesia">>}}),
-    ?cfg(component_backend, cets, #{<<"general">> => #{<<"component_backend">> => <<"cets">>}}),
+    ?cfg(component_backend, cets, #{<<"general">> => #{<<"component_backend">> => <<"cets">>},
+                                    <<"internal_databases">> => #{<<"cets">> => #{}, <<"mnesia">> => #{}}}),
     ?err(#{<<"general">> => #{<<"component_backend">> => <<"amnesia">>}}).
 
 s2s_backend(_Config) ->
@@ -479,8 +492,8 @@ listen_c2s_just_tls(_Config) ->
                                        <<"tls">> => Opts}) end,
     P = [listen, 1, tls],
     M = tls_ca_raw(),
-    ?cfg(P, maps:merge(default_xmpp_tls(), tls_ca()), T(M)),
-    test_just_tls_server(P, T),
+    ?cfg(P, config([listen, c2s, tls], tls_ca()), T(M)),
+    test_just_tls_xmpp(P, T),
     ?cfg(P ++ [mode], tls, T(M#{<<"mode">> => <<"tls">>})),
     ?cfg(P ++ [disconnect_on_failure], false, T(M#{<<"disconnect_on_failure">> => false})),
     ?cfg(P ++ [crl_files], ["priv/cert.pem"], % note: this is not a real CRL file
@@ -506,8 +519,8 @@ listen_s2s_tls(_Config) ->
     T = fun(Opts) -> listen_raw(s2s, #{<<"port">> => 5269, <<"tls">> => Opts}) end,
     P = [listen, 1, tls],
     M = tls_ca_raw(),
-    ?cfg(P, maps:merge(default_xmpp_tls(), tls_ca()), T(M)),
-    test_just_tls_server(P, T).
+    ?cfg(P, config([listen, s2s, tls], tls_ca()), T(M)),
+    test_just_tls_xmpp(P, T).
 
 listen_component(_Config) ->
     Defs = #{<<"port">> => 8888, <<"password">> => <<"secret">>},
@@ -535,8 +548,8 @@ listen_component_tls(_Config) ->
                                              <<"tls">> => Opts}) end,
     P = [listen, 1, tls],
     M = tls_ca_raw(),
-    ?cfg(P, maps:merge(config_parser_helper:default_xmpp_tls_tls(), tls_ca()), T(M)),
-    test_just_tls_server(P, T).
+    ?cfg(P, config([listen, component, tls], tls_ca()), T(M)),
+    test_just_tls_xmpp(P, T).
 
 listen_http(_Config) ->
     T = fun(Opts) -> listen_raw(http, maps:merge(#{<<"port">> => 5280}, Opts)) end,
@@ -570,31 +583,16 @@ listen_http_handlers_invalid(_Config) ->
                                    <<"path">> => <<"/cutlery">>}]})).
 
 listen_http_handlers_bosh(_Config) ->
-    test_listen_http_handler(mod_bosh).
+    test_listen_http_handler(mongoose_bosh_handler).
 
-listen_http_handlers_websockets(_Config) ->
-    {P, T} = test_listen_http_handler(mod_websockets),
+listen_http_handlers_websocket(_Config) ->
+    {P, T} = test_listen_http_handler(mongoose_websocket_handler),
     ?cfg(P ++ [timeout], 30000, T(#{<<"timeout">> => 30000})),
     ?cfg(P ++ [ping_rate], 20, T(#{<<"ping_rate">> => 20})),
     ?cfg(P ++ [max_stanza_size], 10000, T(#{<<"max_stanza_size">> => 10000})),
     ?err(T(#{<<"timeout">> => -1})),
     ?err(T(#{<<"ping_rate">> => 0})),
     ?err(T(#{<<"max_stanza_size">> => 0})).
-
-listen_http_handlers_client_api(_Config) ->
-    {P, T} = test_listen_http_handler(mongoose_client_api),
-    ?cfg(P ++ [handlers], [messages],
-         T(#{<<"handlers">> => [<<"messages">>]})),
-    ?cfg(P ++ [docs], false, T(#{<<"docs">> => false})),
-    ?err(T(#{<<"handlers">> => [<<"invalid">>]})),
-    ?err(T(#{<<"docs">> => <<"maybe">>})).
-
-listen_http_handlers_admin_api(_Config) ->
-    {P, T} = test_listen_http_handler(mongoose_admin_api),
-    ?cfg(P ++ [handlers], [muc, inbox],
-         T(#{<<"handlers">> => [<<"muc">>, <<"inbox">>]})),
-    ?err(T(#{<<"handlers">> => [<<"invalid">>]})),
-    test_listen_http_handler_creds(P, T).
 
 listen_http_handlers_graphql(_Config) ->
     T = fun graphql_handler_raw/1,
@@ -843,7 +841,7 @@ auth_jwt(_Config) ->
     Opts = #{<<"secret">> => #{<<"value">> => <<"secret123">>},
              <<"algorithm">> => <<"HS512">>,
              <<"username_key">> => <<"user">>}, % tested together as all options are required
-    Config = #{algorithm => <<"HS512">>,
+    Config = #{algorithm => hs512,
                secret => {value, <<"secret123">>},
                username_key => user},
     ?cfgh([auth, jwt], Config,
@@ -852,6 +850,8 @@ auth_jwt(_Config) ->
           auth_raw(<<"jwt">>, Opts#{<<"secret">> := #{<<"file">> => <<"priv/jwt_secret">>}})),
     ?cfgh([auth, jwt, secret], {env, "SECRET"},
           auth_raw(<<"jwt">>, Opts#{<<"secret">> := #{<<"env">> => <<"SECRET">>}})),
+    ?cfgh([auth, jwt, algorithm], es384,
+          auth_raw(<<"jwt">>, Opts#{<<"algorithm">> := <<"ES384">>})),
     ?errh(auth_raw(<<"jwt">>, Opts#{<<"secret">> := #{<<"value">> => 123}})),
     ?errh(auth_raw(<<"jwt">>, Opts#{<<"secret">> := #{<<"file">> => <<>>}})),
     ?errh(auth_raw(<<"jwt">>, Opts#{<<"secret">> := #{<<"env">> => <<>>}})),
@@ -1155,13 +1155,38 @@ test_just_tls_client(P, T) ->
     test_just_tls_common(P, T),
     test_just_tls_client_sni(P, T),
     M = tls_ca_raw(),
+    ?err(T(M#{<<"client_renegotiation">> => false})), % server-only
+    ?err(T(M#{<<"partial_chain">> => true})), % server-only
     ?err(T(M#{<<"dhfile">> => <<"priv/dh.pem">>})). % server-only
 
 test_just_tls_server(P, T) ->
     test_just_tls_common(P, T),
     M = tls_ca_raw(),
-    ?cfg(P ++ [dhfile], "priv/dh.pem", T(M#{<<"dhfile">> => <<"priv/dh.pem">>})),
-    ?err(T(M#{<<"dhfile">> => <<"no_such_file.pem">>})).
+    ?cfg(P ++ [client_renegotiation], false, T(M#{~"client_renegotiation" => false})),
+    ?cfg(P ++ [partial_chain], true, T(M#{~"partial_chain" => true})),
+    ?cfg(P ++ [dhfile], "priv/dh.pem", T(M#{~"dhfile" => ~"priv/dh.pem"})),
+    ?err(T(M#{~"client_renegotiation" => ~"false"})),
+    ?err(T(M#{~"partial_chain" => ~"true"})),
+    ?err(T(M#{~"dhfile" => ~"no_such_file.pem"})),
+    test_just_tls_server_option_compatibility(P, T, M).
+
+test_just_tls_server_option_compatibility(P, T, M) ->
+    ?cfg(P ++ [client_renegotiation], true,
+         T(M#{~"versions" => [~"tlsv1.2", ~"tlsv1.3"], ~"client_renegotiation" => true})),
+    ?cfg(P ++ [dhfile], "priv/dh.pem",
+         T(M#{~"versions" => [~"tlsv1.2", ~"tlsv1.3"], ~"dhfile" => ~"priv/dh.pem"})),
+    ?cfg(P ++ [partial_chain], false,
+         T(M#{~"versions" => [~"tlsv1.3"], ~"partial_chain" => false})),
+    ?err([#{reason := tlsv1_3_incompatible_options, options := [client_renegotiation]}],
+         T(M#{~"versions" => [~"tlsv1.3"], ~"client_renegotiation" => true})),
+    ?err([#{reason := tlsv1_3_incompatible_options, options := [dhfile]}],
+         T(M#{~"versions" => [~"tlsv1.3"], ~"dhfile" => ~"priv/dh.pem"})).
+
+test_just_tls_xmpp(P, T) ->
+    test_just_tls_server(P, T),
+    M = tls_ca_raw(),
+    ?cfg(P ++ [keep_secrets], true, T(M#{<<"keep_secrets">> => true})),
+    ?err(T(M#{<<"keep_secrets">> => <<"sslkeylog.txt">>})).
 
 test_just_tls_common(P, T) ->
     ?cfg(P ++ [verify_mode], none, T(#{<<"verify_mode">> => <<"none">>})),
@@ -1207,18 +1232,21 @@ tls_ca_raw() ->
 %% tests: internal_databases
 
 internal_database_cets(_Config) ->
-    CetsEnabled = #{<<"internal_databases">> => #{<<"cets">> => #{}}},
-    CetsFile = #{<<"internal_databases">> => #{<<"cets">> =>
+    CetsEnabled = #{<<"internal_databases">> => #{<<"cets">> => #{}, <<"mnesia">> => #{}}},
+    CetsFile = #{<<"internal_databases">> => #{<<"mnesia">> => #{}, <<"cets">> =>
         #{<<"backend">> => <<"file">>, <<"node_list_file">> => <<"/dev/null">>}}},
     %% No internal_databases section means only mnesia
     ?cfg([internal_databases], #{mnesia => #{}}, #{}), % default
-    %% Empty internal_databases could be configured explicitly
-    ?cfg([internal_databases], #{}, #{<<"internal_databases">> => #{}}),
+    %% Empty internal_databases is invalid because default global backends require mnesia
+    ?err([#{reason := backend_requires_internal_database}],
+         #{<<"internal_databases">> => #{}}),
 
     ?cfg([internal_databases, cets, backend], file,
-         #{<<"internal_databases">> => #{<<"cets">> => #{<<"backend">> => <<"file">>}}}),
+         #{<<"internal_databases">> => #{<<"mnesia">> => #{},
+                                         <<"cets">> => #{<<"backend">> => <<"file">>}}}),
     ?cfg([internal_databases, cets, backend], rdbms,
-         #{<<"internal_databases">> => #{<<"cets">> => #{<<"cluster_name">> => <<"test">>}}}),
+         #{<<"internal_databases">> => #{<<"mnesia">> => #{},
+                                         <<"cets">> => #{<<"cluster_name">> => <<"test">>}}}),
 
     ?cfg([internal_databases, cets, cluster_name], mongooseim, CetsEnabled),
     ?cfg([internal_databases, cets, node_list_file], "/dev/null", CetsFile),
@@ -1227,6 +1255,39 @@ internal_database_cets(_Config) ->
          #{<<"internal_databases">> => #{<<"mnesia">> => #{}}}),
     ?err(#{<<"internal_databases">> => #{<<"cets">> => #{<<"backend">> => <<"mnesia">>}}}),
     ?err(#{<<"internal_databases">> => #{<<"cets">> => #{<<"cluster_name">> => 123}}}).
+
+module_backend_requires_internal_db(_Config) ->
+    %% mod_roster defaults to mnesia backend, which requires mnesia in internal_databases
+    Config = #{<<"internal_databases">> => #{<<"cets">> => #{}},
+               <<"general">> => #{<<"sm_backend">> => <<"cets">>,
+                                  <<"component_backend">> => <<"cets">>,
+                                  <<"s2s_backend">> => <<"cets">>},
+               <<"modules">> => #{<<"mod_roster">> => #{}}},
+    ?err([#{reason := backend_requires_internal_database}], Config).
+
+global_backend_requires_internal_db(_Config) ->
+    %% sm_backend set to cets but only mnesia is in internal_databases (default)
+    ?err([#{reason := backend_requires_internal_database}],
+         #{<<"general">> => #{<<"sm_backend">> => <<"cets">>}}).
+
+service_backend_requires_internal_db(_Config) ->
+    %% service_bosh backend set to cets but only mnesia is in internal_databases (default)
+    ?err([#{reason := backend_requires_internal_database}],
+         #{<<"services">> => #{<<"service_bosh">> => #{<<"backend">> => <<"cets">>}}}).
+
+auth_backend_requires_internal_db(_Config) ->
+    %% anonymous auth backend set to cets but only mnesia is in internal_databases (default)
+    ?err([#{reason := backend_requires_internal_database}],
+         #{<<"auth">> => #{<<"anonymous">> => #{<<"backend">> => <<"cets">>}}}).
+
+valid_backend_configuration(_Config) ->
+    %% mod_roster with mnesia backend + default internal_databases (includes mnesia) -> ok
+    ?cfgh([modules, mod_roster, backend], mnesia,
+          #{<<"modules">> => #{<<"mod_roster">> => #{}}}),
+    %% cets backends with cets in internal_databases -> ok
+    ?cfg(sm_backend, cets,
+         #{<<"general">> => #{<<"sm_backend">> => <<"cets">>},
+           <<"internal_databases">> => #{<<"cets">> => #{}, <<"mnesia">> => #{}}}).
 
 %% tests: shaper, acl, access
 shaper(_Config) ->
@@ -1521,38 +1582,32 @@ mod_fast_auth_token(_Config) ->
 mod_blocking(_Config) ->
     test_privacy_opts(mod_blocking).
 
-mod_bosh(_Config) ->
-    check_module_defaults(mod_bosh),
-    P = [modules, mod_bosh],
-    T = fun(K, V) -> #{<<"modules">> => #{<<"mod_bosh">> => #{K => V}}} end,
-    ?cfgh(P ++ [backend], mnesia, T(<<"backend">>, <<"mnesia">>)),
-    ?cfgh(P ++ [inactivity], 10, T(<<"inactivity">>, 10)),
-    ?cfgh(P ++ [inactivity], infinity, T(<<"inactivity">>, <<"infinity">>)),
-    ?cfgh(P ++ [max_wait], 10, T(<<"max_wait">>, 10)),
-    ?cfgh(P ++ [max_wait], infinity, T(<<"max_wait">>, <<"infinity">>)),
-    ?cfgh(P ++ [server_acks], true, T(<<"server_acks">>, true)),
-    ?cfgh(P ++ [server_acks], false, T(<<"server_acks">>, false)),
-    ?cfgh(P ++ [max_pause], 10, T(<<"max_pause">>, 10)),
-    ?errh(T(<<"backend">>, <<"nodejs">>)),
-    ?errh(T(<<"inactivity">>, 0)),
-    ?errh(T(<<"inactivity">>, <<"10">>)),
-    ?errh(T(<<"inactivity">>, <<"inactivity">>)),
-    ?errh(T(<<"max_wait">>, <<"10">>)),
-    ?errh(T(<<"max_wait">>, 0)),
-    ?errh(T(<<"server_acks">>, -1)),
-    ?errh(T(<<"maxpause">>, 0)).
+mod_broadcast(_Config) ->
+    check_module_defaults(mod_broadcast),
+    T = fun(K, V) -> #{<<"modules">> => #{<<"mod_broadcast">> => #{K => V}}} end,
+    P = [modules, mod_broadcast],
+    ?cfgh(P ++ [backend], rdbms, T(<<"backend">>, <<"rdbms">>)),
+    ?cfgh(P ++ [lease_time], 1200, T(<<"lease_time">>, 1200)),
+    ?errh(T(<<"lease_time">>, 0)),
+    ?errh(T(<<"lease_time">>, -1)),
+    ?errh(T(<<"lease_time">>, <<"600">>)),
+    ?errh(T(<<"backend">>, <<"mnesia">>)),
+    ?errh(T(<<"backend">>, <<"invalid">>)).
 
 mod_caps(_Config) ->
-    check_module_defaults(mod_caps),
-    T = fun(K, V) -> #{<<"modules">> => #{<<"mod_caps">> => #{K => V}}} end,
+    %% This module needs cets while default general options need mnesia
+    Required = #{<<"internal_databases">> => #{<<"cets">> => #{}, <<"mnesia">> => #{}}},
+    check_module_defaults(mod_caps, Required),
+    T = fun(K, V) -> Required#{<<"modules">> => #{<<"mod_caps">> => #{K => V}}} end,
     P = [modules, mod_caps],
-    ?cfgh(P ++ [cache_size], 10, T(<<"cache_size">>, 10)),
-    ?cfgh(P ++ [cache_life_time], 10, T(<<"cache_life_time">>, 10)),
-    ?cfgh(P ++ [backend], mnesia, T(<<"backend">>, <<"mnesia">>)),
-    ?errh(T(<<"cache_size">>, 0)),
-    ?errh(T(<<"cache_size">>, <<"infinity">>)),
-    ?errh(T(<<"cache_life_time">>, 0)),
-    ?errh(T(<<"cache_life_time">>, <<"infinity">>)).
+    ?cfgh(P ++ [backend], cets, T(<<"backend">>, <<"cets">>)),
+    ?cfgh(P ++ [iq_response_timeout], 2000, T(<<"iq_response_timeout">>, 2000)),
+    ?cfgh(P ++ [versions], [v1], T(<<"versions">>, [<<"v1">>])),
+    ?errh([#{reason := backend_requires_internal_database}],
+          #{<<"modules">> => #{<<"mod_caps">> => #{}}}),
+    ?errh(T(<<"backend">>, <<"mnesia">>)),
+    ?errh(T(<<"iq_response_timeout">>, 0)),
+    ?errh(T(<<"versions">>, [<<"v3">>])).
 
 mod_cache_users(_Config) ->
     check_module_defaults(mod_cache_users),
@@ -1574,9 +1629,11 @@ mod_csi(_Config) ->
     check_module_defaults(mod_csi),
     T = fun(K, V) -> #{<<"modules">> => #{<<"mod_csi">> => #{K => V}}} end,
     P = [modules, mod_csi],
-    ?cfgh(P ++ [buffer_max], 10, T(<<"buffer_max">>, 10)),
-    ?cfgh(P ++ [buffer_max], infinity, T(<<"buffer_max">>, <<"infinity">>)),
-    ?errh(T(<<"buffer_max">>, -1)).
+    ?cfgh(P ++ [buffer], config_parser_helper:default_config(P ++ [buffer]),
+          T(<<"buffer">>, #{})),
+    ?cfgh(P ++ [buffer, max_size], 10, T(<<"buffer">>, #{<<"max_size">> => 10})),
+    ?cfgh(P ++ [buffer, max_size], infinity, T(<<"buffer">>, #{<<"max_size">> => <<"infinity">>})),
+    ?errh(T(<<"buffer">>, #{<<"max_size">> => -1})).
 
 mod_disco(_Config) ->
     check_module_defaults(mod_disco),
@@ -1630,6 +1687,8 @@ mod_extdisco(_Config) ->
     ?cfgh(P, [Service#{transport => <<"udp">>}], T(RequiredOpts#{<<"transport">> => <<"udp">>})),
     ?cfgh(P, [Service#{username => <<"user">>}], T(RequiredOpts#{<<"username">> => <<"user">>})),
     ?cfgh(P, [Service#{password => <<"pass">>}], T(RequiredOpts#{<<"password">> => <<"pass">>})),
+    ?cfgh(P, [Service#{secret => <<"sec">>, ttl => 3600}],
+          T(RequiredOpts#{<<"secret">> => <<"sec">>})),
     [?errh(T(maps:remove(Key, RequiredOpts))) || Key <- maps:keys(RequiredOpts)],
     [?errh(T(RequiredOpts#{Key => 1})) || Key <- maps:keys(RequiredOpts)],
     ?errh(T(RequiredOpts#{<<"type">> => <<>>})),
@@ -1637,7 +1696,18 @@ mod_extdisco(_Config) ->
     ?errh(T(RequiredOpts#{<<"port">> => -1})),
     ?errh(T(RequiredOpts#{<<"transport">> => <<>>})),
     ?errh(T(RequiredOpts#{<<"username">> => <<>>})),
-    ?errh(T(RequiredOpts#{<<"password">> => <<>>})).
+    ?errh(T(RequiredOpts#{<<"password">> => <<>>})),
+    ?errh(T(RequiredOpts#{<<"secret">> => <<"sec">>, <<"password">> => <<"pass">>})),
+    ?errh(T(RequiredOpts#{<<"secret">> => <<"sec">>, <<"username">> => <<"user">>})).
+
+mod_external_filter(_Config) ->
+    % This module doesn't have any defaults, hence no check_module_defaults/1 call
+    P = [modules, mod_external_filter],
+    T = fun(Opts) -> #{<<"modules">> => #{<<"mod_external_filter">> => Opts}} end,
+    ?cfgh(P ++ [pool_tag], external_service_http, T(#{<<"pool_tag">> => <<"external_service_http">>})),
+    ?errh(T(#{<<"pool_tag">> => <<>>})),
+    ?errh(T(#{<<"pool_tag">> => 123})),
+    ?errh(T(#{})).
 
 mod_inbox(_Config) ->
     check_module_defaults(mod_inbox),
@@ -1890,6 +1960,55 @@ mod_event_pusher_push(_Config) ->
     ?errh(T(#{<<"virtual_pubsub_hosts">> => [<<"invalid.sub@HOST@">>]})),
     ?errh(T(#{<<"virtual_pubsub_hosts">> => [<<"invalid.sub.@HOST@.as.well">>]})).
 
+mod_event_pusher_push_rules(_Config) ->
+    P = [modules, mod_event_pusher, push],
+    T0 = fun(Opts) -> #{~"modules" => #{~"mod_event_pusher" => #{~"push" => Opts}}} end,
+    T = fun(RawRules) -> T0(#{~"rules" => RawRules}) end,
+    RawRule = #{~"conditions" => [#{~"event" => ~"msg"}],
+                ~"action" => ~"push",
+                ~"content" => ~"message"},
+    Rule = #{conditions => [#{event => msg}], action => push, content => message},
+    ?cfgh(P ++ [rules], [Rule], T([RawRule])),
+    ?cfgh(P ++ [rules], [Rule#{conditions := [#{event => msg}, #{event => unack_msg}]}],
+          T([RawRule#{~"conditions" := [#{~"event" => ~"msg"}, #{~"event" => ~"unack_msg"}]}])),
+    ?cfgh(P ++ [rules], [Rule#{conditions := [#{type => groupchat}]}],
+          T([RawRule#{~"conditions" := [#{~"type" => ~"groupchat"}]}])),
+    ?cfgh(P ++ [rules], [Rule#{conditions := [#{body => non_empty}]}],
+          T([RawRule#{~"conditions" := [#{~"body" => ~"non_empty"}]}])),
+    ?cfgh(P ++ [rules], [Rule#{conditions := [#{hint => store}]}],
+          T([RawRule#{~"conditions" := [#{~"hint" => ~"store"}]}])),
+    ?cfgh(P ++ [rules], [Rule#{conditions := [#{jingle => true}]}],
+          T([RawRule#{~"conditions" := [#{~"jingle" => true}]}])),
+    ?cfgh(P ++ [rules], [Rule#{conditions := [#{user_status => offline}]}],
+          T([RawRule#{~"conditions" := [#{~"user_status" => ~"offline"}]}])),
+    ?cfgh(P ++ [rules], [Rule#{conditions := [#{client_state => inactive}]}],
+          T([RawRule#{~"conditions" := [#{~"client_state" => ~"inactive"}]}])),
+    ?cfgh(P ++ [rules], [], T([])),
+    ?cfgh(P ++ [rules], [Rule#{conditions := [#{}]}], T([maps:remove(~"conditions", RawRule)])),
+    SkipRule = maps:remove(content, Rule#{action := skip}),
+    SkipRawRule = maps:remove(~"content", RawRule#{~"action" := ~"skip"}),
+    ?cfgh(P ++ [rules], [SkipRule], T([SkipRawRule])),
+    ?errh(T(#{})),
+    ?errh(T([maps:remove(~"action", RawRule)])),
+    ?errh([#{reason := missing_push_rule_content}], T([maps:remove(~"content", RawRule)])),
+    ?errh([#{reason := unsupported_push_rule_content}], T([RawRule#{~"action" := ~"skip"}])),
+    ?errh(T([RawRule, RawRule])),
+    ?errh(T([RawRule#{~"conditions" := []}])),
+    ?errh(T([RawRule#{~"conditions" := [#{}]}])),
+    ?errh(T([RawRule#{~"conditions" := [#{~"event" => ~"msg"}, #{~"event" => ~"msg"}]}])),
+    ?errh(T([RawRule#{~"action" := ~"notify"}])),
+    ?errh(T([RawRule#{~"content" := ~"summary"}])),
+    ?errh(T([RawRule#{~"conditions" := [#{~"event" => ~"presence"}]}])),
+    ?errh(T([RawRule#{~"conditions" := [#{~"type" => ~"error"}]}])),
+    ?errh(T([RawRule#{~"conditions" := [#{~"body" => ~"present"}]}])),
+    ?errh(T([RawRule#{~"conditions" := [#{~"hint" => ~"archive"}]}])),
+    ?errh(T([RawRule#{~"conditions" := [#{~"jingle" => ~"yes"}]}])),
+    ?errh(T([RawRule#{~"conditions" := [#{~"user_status" => ~"away"}]}])),
+    ?errh(T([RawRule#{~"conditions" := [#{~"client_state" => ~"away"}]}])),
+    ?errh([#{reason := invalid_push_options}],
+          T0(#{~"plugin_module" => ~"mod_event_pusher_push_plugin_defaults",
+               ~"rules" => [RawRule]})).
+
 test_wpool(P, T) ->
     ?cfgh(P, default_config(P), T(#{})),
     ?cfgh(P ++ [workers], 200, T(#{<<"workers">> => 200})),
@@ -1954,11 +2073,7 @@ mod_http_upload(_Config) ->
     P = [modules, mod_http_upload],
     RequiredOpts = #{<<"s3">> => http_upload_s3_required_opts()},
     S3Cfg = http_upload_s3_expected_cfg(),
-    ?cfgh(P, mod_config(mod_http_upload,
-        #{host => <<"upload.@HOST@">>,
-          s3 => config_parser_helper:config([modules, mod_http_upload, s3], S3Cfg)
-         }),
-        T(RequiredOpts)),
+    ?cfgh(P, config(P, #{s3 => http_upload_s3_expected_cfg()}), T(RequiredOpts)),
     ?cfgh(P ++ [s3], S3Cfg#{add_acl => false}, T(RequiredOpts)),
     ?cfgh(P ++ [host], {prefix, <<"upload.">>},
           T(RequiredOpts#{<<"host">> => <<"upload.@HOST@">>})),
@@ -2012,33 +2127,6 @@ http_upload_s3_expected_cfg() ->
       bucket_url => <<"https://s3-eu-west-1.amazonaws.com/mybucket">>,
       region => <<"antarctica-1">>,
       secret_access_key => <<"ILOVEU">>}.
-
-mod_jingle_sip(_Config) ->
-    check_module_defaults(mod_jingle_sip),
-    T = fun(Opts) -> #{<<"modules">> => #{<<"mod_jingle_sip">> => Opts}} end,
-    P = [modules, mod_jingle_sip],
-    ?cfgh(P ++ [backend], mnesia, T(#{<<"backend">> => <<"mnesia">>})),
-    ?cfgh(P ++ [proxy_host], "proxxxy.com",
-          T(#{<<"proxy_host">> => <<"proxxxy.com">>})),
-    ?cfgh(P ++ [proxy_port], 5601,
-          T(#{<<"proxy_port">> => 5601})),
-    ?cfgh(P ++ [listen_port], 5602,
-          T(#{<<"listen_port">> => 5602})),
-    ?cfgh(P ++ [local_host], "localhost",
-          T(#{<<"local_host">> => <<"localhost">>})),
-    ?cfgh(P ++ [sdp_origin], "127.0.0.1",
-          T(#{<<"sdp_origin">> => <<"127.0.0.1">>})),
-    ?cfgh(P ++ [transport], "tcp",
-          T(#{<<"transport">> => <<"tcp">>})),
-    ?cfgh(P ++ [username_to_phone], [{<<"2000006168">>, <<"+919177074440">>}],
-          T(#{<<"username_to_phone">> => [#{<<"username">> => <<"2000006168">>,
-                                            <<"phone">> => <<"+919177074440">>}]})),
-    ?errh(T(#{<<"backend">> => <<"amnesia">>})),
-    ?errh(T(#{<<"proxy_host">> => 1})),
-    ?errh(T(#{<<"proxy_port">> => 1000000})),
-    ?errh(T(#{<<"listen_port">> => -1})),
-    ?errh(T(#{<<"local_host">> => <<>>})),
-    ?errh(T(#{<<"sdp_origin">> => <<"abc">>})).
 
 mod_keystore(_Config) ->
     check_module_defaults(mod_keystore),
@@ -2286,7 +2374,6 @@ mod_muc_default_room(_Config) ->
     ?cfgh(P ++ [password], <<"secret">>, T(<<"password">>, <<"secret">>)),
     ?cfgh(P ++ [anonymous], true, T(<<"anonymous">>, true)),
     ?cfgh(P ++ [max_users],  100, T(<<"max_users">>, 100)),
-    ?cfgh(P ++ [logging], false, T(<<"logging">>, false)),
     ?cfgh(P ++ [maygetmemberlist], [moderator],
           T(<<"maygetmemberlist">>, [<<"moderator">>])),
     ?cfgh(P ++ [subject], <<"Lambda days">>, T(<<"subject">>, <<"Lambda days">>)),
@@ -2310,7 +2397,6 @@ mod_muc_default_room(_Config) ->
     ?errh(T(<<"password">>, false)),
     ?errh(T(<<"anonymous">>, <<"maybe">>)),
     ?errh(T(<<"max_users">>, 0)),
-    ?errh(T(<<"logging">>, [true, false])),
     ?errh(T(<<"maygetmemberlist">>, <<"moderator">>)),
     ?errh(T(<<"maygetmemberlist">>, [<<>>])),
     ?errh(T(<<"subject">>, [<<"subjective">>])),
@@ -2335,42 +2421,6 @@ mod_muc_default_room_affiliations(_Config) ->
     ?errh(T([RequiredOpts#{<<"resource">> := false}])),
     ?errh(T([RequiredOpts#{<<"affiliation">> := <<>>}])).
 
-mod_muc_log(_Config) ->
-    check_module_defaults(mod_muc_log),
-    P = [modules, mod_muc_log],
-    T = fun(K, V) -> #{<<"modules">> => #{<<"mod_muc_log">> => #{K => V}}} end,
-    ?cfgh(P ++ [outdir], "www/muc", T(<<"outdir">>, <<"www/muc">>)),
-    ?cfgh(P ++ [access_log], muc_admin, T(<<"access_log">>, <<"muc_admin">>)),
-    ?cfgh(P ++ [dirtype], subdirs, T(<<"dirtype">>, <<"subdirs">>)),
-    ?cfgh(P ++ [dirname], room_name, T(<<"dirname">>, <<"room_name">>)),
-    ?cfgh(P ++ [file_format], html, T(<<"file_format">>, <<"html">>)),
-    ?cfgh(P ++ [css_file], <<"path/to/css_file">>,
-          T(<<"css_file">>, <<"path/to/css_file">>)),
-    ?cfgh(P ++ [timezone], local, T(<<"timezone">>, <<"local">>)),
-    ?cfgh(P ++ [spam_prevention], false, T(<<"spam_prevention">>, false)),
-    ?errh(T(<<"outdir">>, <<"does/not/exist">>)),
-    ?errh(T(<<"access_log">>, 1)),
-    ?errh(T(<<"dirtype">>, <<"imaginary">>)),
-    ?errh(T(<<"dirname">>, <<"dyrektory">>)),
-    ?errh(T(<<"file_format">>, <<"none">>)),
-    ?errh(T(<<"css_file">>, <<>>)),
-    ?errh(T(<<"timezone">>, <<"yes">>)),
-    ?errh(T(<<"spam_prevention">>, <<"spam and eggs and spam">>)).
-
-mod_muc_log_top_link(_Config) ->
-    P = [modules, mod_muc_log, top_link],
-    T = fun(V) ->
-                M = #{<<"mod_muc_log">> => #{<<"top_link">> => V}},
-                #{<<"modules">> => M}
-        end,
-    RequiredOpts = #{<<"target">> => <<"https://esl.github.io/MongooseDocs/">>,
-                     <<"text">> => <<"Docs">>},
-    ExpectedCfg = {"https://esl.github.io/MongooseDocs/", "Docs"},
-    ?cfgh(P, ExpectedCfg, T(RequiredOpts)),
-    [?errh(T(maps:remove(K, RequiredOpts))) || K <- maps:keys(RequiredOpts)],
-    ?errh(T(RequiredOpts#{<<"target">> => true})),
-    ?errh(T(RequiredOpts#{<<"text">> => <<"">>})).
-
 mod_muc_light(_Config) ->
     check_module_defaults(mod_muc_light),
     T = fun(Opts) -> #{<<"modules">> => #{<<"mod_muc_light">> => Opts}} end,
@@ -2384,8 +2434,6 @@ mod_muc_light(_Config) ->
           T(#{<<"host">> => <<"muclight.test">>})),
     ?cfgh(P ++ [equal_occupants], true,
           T(#{<<"equal_occupants">> => true})),
-    ?cfgh(P ++ [legacy_mode], false,
-          T(#{<<"legacy_mode">> => false})),
     ?cfgh(P ++ [rooms_per_user], 100,
           T(#{<<"rooms_per_user">> => 100})),
     ?cfgh(P ++ [blocking], false,
@@ -2410,7 +2458,6 @@ mod_muc_light(_Config) ->
     ?errh(T(#{<<"host">> => <<"invalid.sub.@HOST@.as.well">>})),
     ?errh(T(#{<<"host">> => <<"inv@lidsub.@HOST@">>})),
     ?errh(T(#{<<"equal_occupants">> => <<"true">>})),
-    ?errh(T(#{<<"legacy_mode">> => 1234})),
     ?errh(T(#{<<"rooms_per_user">> => 0})),
     ?errh(T(#{<<"blocking">> => <<"true">>})),
     ?errh(T(#{<<"all_can_configure">> => []})),
@@ -2432,6 +2479,12 @@ mod_muc_light_config_schema(_Config) ->
           T([Field#{<<"integer_value">> => 1}])),
     ?cfgh(P, [{<<"my_field">>, 0.5, my_field, float}],
           T([Field#{<<"float_value">> => 0.5}])),
+    ?cfgh(P, [{<<"my_field">>, true, my_field, boolean}],
+          T([Field#{<<"boolean_value">> => true}])),
+    ?cfgh(P, [{<<"my_field">>, <<"private">>, my_field,
+               {enum, [<<"private">>, <<"public">>]}}],
+          T([Field#{<<"enum_value">> => <<"private">>,
+                    <<"enum_values">> => [<<"private">>, <<"public">>]}])),
     ?cfgh(P, [{<<"my_field">>, 0, your_field, integer}],
           T([Field#{<<"integer_value">> => 0,
                     <<"internal_key">> => <<"your_field">>}])),
@@ -2449,10 +2502,22 @@ mod_muc_light_config_schema(_Config) ->
     ?errh(T([Field#{<<"string_value">> => 0}])),
     ?errh(T([Field#{<<"integer_value">> => 1.5}])),
     ?errh(T([Field#{<<"float_value">> => 1}])),
+    ?errh(T([Field#{<<"boolean_value">> => <<"yes">>}])),
+    ?errh(T([Field#{<<"enum_value">> => <<"private">>}])),
+    ?errh(T([Field#{<<"enum_value">> => <<"private">>, <<"enum_values">> => [<<"public">>]}])),
+    ?errh([#{reason := invalid_reserved_field_type}],
+          T([#{<<"field">> => <<"roomname">>, <<"enum_value">> => <<"private">>,
+               <<"enum_values">> => [<<"private">>]}])),
     ?errh(T([Field#{<<"integer_value">> => 0,
                     <<"string_value">> => <<"My Room">>}])),
     ?errh(T([Field#{<<"integer_value">> => 0,
-                    <<"internal_key">> => <<>>}])).
+                    <<"internal_key">> => <<>>}])),
+    ?errh([#{reason := invalid_reserved_field_type}],
+          T([#{<<"field">> => <<"roomname">>, <<"boolean_value">> => true}])),
+    ?errh([#{reason := invalid_reserved_field_type}],
+          T([#{<<"field">> => <<"all_can_configure">>, <<"string_value">> => <<"yes">>}])),
+    ?errh([#{reason := invalid_reserved_field_type}],
+          T([#{<<"field">> => <<"all_can_invite">>, <<"string_value">> => <<"no">>}])).
 
 mod_offline(_Config) ->
     check_module_defaults(mod_offline),
@@ -2518,6 +2583,26 @@ mod_pubsub(_Config) ->
     check_module_defaults(mod_pubsub),
     T = fun(Opts) -> #{<<"modules">> => #{<<"mod_pubsub">> => Opts}} end,
     P = [modules, mod_pubsub],
+    ?cfgh(P ++ [backend], rdbms,
+          T(#{<<"backend">> => <<"rdbms">>})),
+    ?cfgh(P ++ [max_items_per_node], 20,
+          T(#{<<"max_items_per_node">> => 20})),
+    ?cfgh(P ++ [default_node_config, access_model], open,
+          T(#{<<"default_node_config">> => #{<<"access_model">> => <<"open">>}})),
+    ?cfgh(P ++ [default_node_config, max_items], 20,
+          T(#{<<"default_node_config">> => #{<<"max_items">> => 20}})),
+    ?cfgh(P ++ [default_node_config, max_items], infinity,
+          T(#{<<"default_node_config">> => #{<<"max_items">> => <<"infinity">>}})),
+    ?errh(T(#{<<"backend">> => <<"mysql">>})),
+    ?errh(T(#{<<"max_items_per_node">> => -1})),
+    ?errh(T(#{<<"default_node_config">> => #{<<"access_model">> => <<"authorize">>}})),
+    ?errh(T(#{<<"default_node_config">> => #{<<"max_items">> => -1}})).
+
+mod_pubsub_old(_Config) ->
+    check_iqdisc(mod_pubsub_old),
+    check_module_defaults(mod_pubsub_old),
+    T = fun(Opts) -> #{<<"modules">> => #{<<"mod_pubsub_old">> => Opts}} end,
+    P = [modules, mod_pubsub_old],
     ?cfgh(P ++ [host], {prefix, <<"pubsub.">>},
           T(#{<<"host">> => <<"pubsub.@HOST@">>})),
     ?cfgh(P ++ [host], {fqdn, <<"pubsub.test">>},
@@ -2561,10 +2646,10 @@ mod_pubsub(_Config) ->
     ?errh(T(#{<<"item_publisher">> => 1})),
     ?errh(T(#{<<"sync_broadcast">> => []})).
 
-mod_pubsub_pep_mapping(_Config) ->
-    T = fun(Opts) -> #{<<"modules">> => #{<<"mod_pubsub">> =>
-                                              #{<<"pep_mapping">> => Opts}}} end,
-    P = [modules, mod_pubsub, pep_mapping],
+mod_pubsub_old_pep_mapping(_Config) ->
+    T = fun(Opts) -> #{<<"modules">> => #{<<"mod_pubsub_old">> =>
+                                             #{<<"pep_mapping">> => Opts}}} end,
+    P = [modules, mod_pubsub_old, pep_mapping],
     RequiredOpts = #{<<"namespace">> => <<"urn:xmpp:microblog:0">>,
                      <<"node">> => <<"mb">>},
     ?cfgh(P ++ [<<"urn:xmpp:microblog:0">>], <<"mb">>,
@@ -2572,10 +2657,10 @@ mod_pubsub_pep_mapping(_Config) ->
     [?errh(T([maps:remove(Key, RequiredOpts)])) || Key <- maps:keys(RequiredOpts)],
     [?errh(T([RequiredOpts#{Key => <<>>}])) || Key <- maps:keys(RequiredOpts)].
 
-mod_pubsub_default_node_config(_Config) ->
-    T = fun(Opts) -> #{<<"modules">> => #{<<"mod_pubsub">> =>
-                                              #{<<"default_node_config">> => Opts}}} end,
-    P = [modules, mod_pubsub, default_node_config],
+mod_pubsub_old_default_node_config(_Config) ->
+    T = fun(Opts) -> #{<<"modules">> => #{<<"mod_pubsub_old">> =>
+                                             #{<<"default_node_config">> => Opts}}} end,
+    P = [modules, mod_pubsub_old, default_node_config],
     ?cfgh(P, [{access_model, open}],
           T(#{<<"access_model">> => <<"open">>})),
     ?cfgh(P, [{deliver_notifications, true}],
@@ -2636,11 +2721,17 @@ mod_push_service_mongoosepush(_Config) ->
           T(#{<<"pool_name">> => <<"test_pool">>})),
     ?cfgh(P ++ [api_version], <<"v2">>,
           T(#{<<"api_version">> => <<"v2">>})),
-    ?cfgh(P ++ [max_http_connections], 999,
-          T(#{<<"max_http_connections">> => 999})),
+    ?cfgh(P ++ [async_sender, flush_interval], 100,
+          T(#{<<"async_sender">> => #{<<"flush_interval">> => 100}})),
+    ?cfgh(P ++ [async_sender, batch_size], 10,
+          T(#{<<"async_sender">> => #{<<"batch_size">> => 10}})),
+    ?cfgh(P ++ [async_sender, pool_size], 2,
+          T(#{<<"async_sender">> => #{<<"pool_size">> => 2}})),
     ?errh(T(#{<<"pool_name">> => 1})),
     ?errh(T(#{<<"api_version">> => <<"v4">>})),
-    ?errh(T(#{<<"max_http_connections">> => -1})).
+    ?errh(T(#{<<"async_sender">> => #{<<"flush_interval">> => 0}})),
+    ?errh(T(#{<<"async_sender">> => #{<<"batch_size">> => 0}})),
+    ?errh(T(#{<<"async_sender">> => #{<<"pool_size">> => 0}})).
 
 mod_register(_Config) ->
     check_module_defaults(mod_register),
@@ -2974,6 +3065,30 @@ incorrect_module(_Config) ->
 
 %% Services
 
+service_bosh(_Config) ->
+    P = [services, service_bosh],
+    T = fun(Opts) -> #{<<"services">> => #{<<"service_bosh">> => Opts}} end,
+    ?cfg(P, default_config(P), T(#{})),
+    ?cfg(P ++ [backend], mnesia, T(#{<<"backend">> => <<"mnesia">>})),
+    ?cfg(P ++ [inactivity], 10, T(#{<<"inactivity">> => 10})),
+    ?cfg(P ++ [inactivity], infinity, T(#{<<"inactivity">> => <<"infinity">>})),
+    ?cfg(P ++ [max_wait], 10, T(#{<<"max_wait">> => 10})),
+    ?cfg(P ++ [max_wait], infinity, T(#{<<"max_wait">> => <<"infinity">>})),
+    ?cfg(P ++ [server_acks], true, T(#{<<"server_acks">> => true})),
+    ?cfg(P ++ [server_acks], false, T(#{<<"server_acks">> => false})),
+    ?cfg(P ++ [max_pause], 10, T(#{<<"max_pause">> => 10})),
+    ?cfg(P ++ [host_types], [<<"h1">>, <<"h2">>], T(#{<<"host_types">> => [<<"h1">>, <<"h2">>]})),
+    ?err(T(#{<<"backend">> => <<"nodejs">>})),
+    ?err(T(#{<<"inactivity">> => 0})),
+    ?err(T(#{<<"inactivity">> => <<"10">>})),
+    ?err(T(#{<<"inactivity">> => <<"inactivity">>})),
+    ?err(T(#{<<"max_wait">> => <<"10">>})),
+    ?err(T(#{<<"max_wait">> => 0})),
+    ?err(T(#{<<"server_acks">> => -1})),
+    ?err(T(#{<<"maxpause">> => 0})),
+    ?err(T(#{<<"host_types">> => <<"host">>})),
+    ?err(T(#{<<"host_types">> => [<<"repeated">>, <<"repeated">>]})).
+
 service_domain_db(_Config) ->
     P = [services, service_domain_db],
     T = fun(Opts) -> #{<<"services">> => #{<<"service_domain_db">> => Opts}} end,
@@ -3120,14 +3235,17 @@ check_iqdisc(ParentP, ParentT) when is_function(ParentT, 1) ->
     ?errh(T(#{<<"workers">> => 10})).
 
 check_module_defaults(Mod) ->
+    check_module_defaults(Mod, #{}).
+
+check_module_defaults(Mod, Required) ->
     ExpectedCfg = default_mod_config(Mod),
     case maps:size(ExpectedCfg) of
         0 ->
             ok;
         _ ->
-            assert_configurable_module(mod_fast_auth_token)
+            assert_configurable_module(Mod)
     end,
-    ?cfgh([modules, Mod], ExpectedCfg, #{<<"modules">> => #{atom_to_binary(Mod) => #{}}}).
+    ?cfgh([modules, Mod], ExpectedCfg, Required#{<<"modules">> => #{atom_to_binary(Mod) => #{}}}).
 
 assert_configurable_module(Module) ->
     case lists:member(Module, mongoose_config_spec:configurable_modules()) of
@@ -3192,7 +3310,13 @@ s2s_outgoing_raw(Opts) ->
 %% helpers for 'host_config' tests
 
 host_config(Config) ->
-    #{<<"host_config">> => [Config#{<<"host_type">> => ?HOST}]}.
+    Globals = global_sections(),
+    GlobalConfig = maps:with(Globals, Config),
+    HostConfig = maps:without(Globals, Config),
+    GlobalConfig#{<<"host_config">> => [HostConfig#{<<"host_type">> => ?HOST}]}.
+
+global_sections() ->
+    [<<"listen">>, <<"internal_databases">>, <<"services">>, <<"shaper">>].
 
 %% helpers for parsing
 

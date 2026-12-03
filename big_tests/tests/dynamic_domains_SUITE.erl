@@ -1,7 +1,5 @@
 -module(dynamic_domains_SUITE).
 
--include_lib("exml/include/exml.hrl").
-
 %% API
 -compile([export_all, nowarn_export_all]).
 -import(distributed_helper, [mim/0, mim2/0, rpc/4,
@@ -32,7 +30,7 @@ groups() ->
 init_per_suite(Config0) ->
     Config = cluster_nodes(?CLUSTER_NODES, Config0),
     insert_domains(?TEST_NODES, ?DOMAINS),
-    instrument_helper:start([{router_no_route_found, #{host_type => ?HOST_TYPE}}]),
+    instrument_helper:start([{router_no_route_found, #{}}]),
     escalus:init_per_suite(Config).
 
 end_per_suite(Config0) ->
@@ -42,6 +40,9 @@ end_per_suite(Config0) ->
     instrument_helper:stop().
 
 init_per_group(with_mod_dynamic_domains_test, Config) ->
+    %% Routing is checked for domains and subdomains that have no S2S route.
+    cth_error_report:expect({what, s2s_dns_lookup_failed}),
+    cth_error_report:expect({what, s2s_srv_lookup_failed}),
     MockedModules = [mod_dynamic_domains_test, mongoose_router],
     [ok = rpc(mim(), meck, new, [Module, [passthrough, no_link]])
      || Module <- MockedModules],
@@ -106,7 +107,7 @@ no_route(Config) ->
             escalus:send(Alice, WrongServerMsg),
 
             escalus_assert:has_no_stanzas(Bob),
-            instrument_helper:wait_and_assert(router_no_route_found, #{host_type => ?HOST_TYPE},
+            instrument_helper:wait_and_assert(router_no_route_found, #{},
                 fun(#{count := 1, to := To}) -> jid:to_binary(To) =:= WrongJID end)
         end,
     escalus:story(Config, [{alice3, 1}, {bob3, 1}], StoryFn).

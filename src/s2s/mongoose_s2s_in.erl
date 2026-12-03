@@ -82,12 +82,16 @@ init({Transport, Ref, LOpts}) ->
 -spec handle_event(gen_statem:event_type(), term(), state(), data()) -> fsm_res().
 handle_event(internal, {connect, {Transport, Ref, LOpts}}, connect, _) when is_atom(Transport) ->
     #{shaper := ShaperName, max_stanza_size := MaxStanzaSize} = LOpts,
-    {ok, Parser} = exml_stream:new_parser([{max_element_size, MaxStanzaSize}]),
-    Shaper = mongoose_shaper:new(ShaperName),
-    Socket = mongoose_xmpp_socket:accept(Transport, s2s, Ref, LOpts),
-    ?LOG_DEBUG(#{what => s2s_in_started, text => "New incoming S2S connection", socket => Socket}),
-    Data = #s2s_data{socket = Socket, parser = Parser, shaper = Shaper, listener_opts = LOpts},
-    {next_state, {wait_for_stream, stream_start}, Data, state_timeout(LOpts)};
+    case mongoose_xmpp_socket:accept(Transport, s2s, Ref, LOpts) of
+        {error, Reason} ->
+            {stop, {shutdown, Reason}};
+        Socket ->
+            ?LOG_DEBUG(#{what => s2s_in_started, text => "New incoming S2S connection", socket => Socket}),
+            {ok, Parser} = exml_stream:new_parser([{max_element_size, MaxStanzaSize}]),
+            Shaper = mongoose_shaper:new(ShaperName),
+            Data = #s2s_data{socket = Socket, parser = Parser, shaper = Shaper, listener_opts = LOpts},
+            {next_state, {wait_for_stream, stream_start}, Data, state_timeout(LOpts)}
+    end;
 handle_event(internal, #xmlstreamstart{attrs = Attrs}, {wait_for_stream, StreamState}, Data) ->
     handle_stream_start(Data, Attrs, StreamState);
 handle_event(internal, Unexpected, {wait_for_stream, _}, Data) ->
@@ -99,9 +103,9 @@ handle_event(internal, #xmlstreamend{}, _, Data) ->
     send_xml(Data, ?XML_STREAM_TRAILER),
     {stop, {shutdown, stream_end}};
 handle_event(internal, #xmlstreamerror{name = <<"element too big">> = Err}, _, Data) ->
-    stream_error(Data, mongoose_xmpp_errors:policy_violation(Data#s2s_data.lang, Err));
+    stream_error(Data, mongoose_xmpp_errors:policy_violation(Err));
 handle_event(internal, #xmlstreamerror{name = Err}, _, Data) ->
-    stream_error(Data, mongoose_xmpp_errors:xml_not_well_formed(Data#s2s_data.lang, Err));
+    stream_error(Data, mongoose_xmpp_errors:xml_not_well_formed(Err));
 handle_event(internal, #xmlel{name = <<"starttls">>} = El, wait_for_feature_before_auth, Data) ->
     handle_starttls(Data, El);
 handle_event(internal, #xmlel{name = <<"auth">>} = El, wait_for_feature_before_auth, Data) ->
@@ -113,7 +117,7 @@ handle_event(internal, #xmlel{} = El, stream_established, Data) ->
 handle_event(info, {Tag, _, _} = SocketData, _, Data) when Tag =:= tcp; Tag =:= ssl ->
     handle_socket_data(Data, SocketData);
 handle_event(info, {Tag, _}, State, _) when Tag =:= tcp_closed; Tag =:= ssl_closed ->
-    ?LOG_WARNING(#{what => s2s_connection_closed, tag => Tag, state => State}),
+    ?LOG_DEBUG(#{what => s2s_connection_closed, tag => Tag, state => State}),
     {stop, {shutdown, Tag}};
 handle_event(info, {Tag, _, Reason}, State, _) when Tag =:= tcp_error; Tag =:= ssl_error ->
     ?LOG_WARNING(#{what => s2s_connection_error, tag => Tag, reason => Reason, state => State}),
@@ -127,7 +131,7 @@ handle_event(cast, {exit, system_shutdown}, _, Data) ->
     send_xml(Data, ?XML_STREAM_TRAILER),
     {stop, {shutdown, system_shutdown}};
 handle_event(cast, {exit, Reason}, _, Data) when is_binary(Reason) ->
-    StreamConflict = mongoose_xmpp_errors:stream_conflict(Data#s2s_data.lang, Reason),
+    StreamConflict = mongoose_xmpp_errors:stream_conflict(Reason),
     send_xml(Data, StreamConflict),
     send_xml(Data, ?XML_STREAM_TRAILER),
     {stop, {shutdown, Reason}};
@@ -150,7 +154,9 @@ handle_event(EventType, EventContent, State, Data) ->
                    event_type => EventType, event_content => EventContent}),
     keep_state_and_data.
 
--spec terminate(term(), state(), data()) -> term().
+-spec terminate(term(), state(), undefined | data()) -> term().
+terminate(Reason, connect, undefined) ->
+    ?LOG_INFO(#{what => s2s_in_failed_to_initialize, reason => Reason});
 terminate(Reason, State, #s2s_data{parser = Parser, socket = Socket} = Data) ->
     ?LOG_DEBUG(#{what => s2s_statem_terminate, reason => Reason, s2s_state => State, s2s_data => Data}),
     exml_stream:free_parser(Parser),
@@ -176,12 +182,12 @@ handle_stream_start(#s2s_data{myname = LServer} = D0,
             Msg = <<"The 'to' attribute differs from the originally provided one">>,
             Info = #{location => ?LOCATION, last_event => {stream_start, Attrs},
                      expected_server => LServer, provided_server => Server},
-            stream_start_error(D0, Info, mongoose_xmpp_errors:host_unknown(?MYLANG, Msg))
+            stream_start_error(D0, Info, mongoose_xmpp_errors:host_unknown(Msg))
     end;
 handle_stream_start(D0, #{<<"xmlns">> := ?NS_SERVER} = Attrs, _State) ->
     Msg = <<"The 'to' attribute is missing">>,
     Info = #{location => ?LOCATION, last_event => {stream_start, Attrs}},
-    stream_start_error(D0, Info, mongoose_xmpp_errors:improper_addressing(?MYLANG, Msg));
+    stream_start_error(D0, Info, mongoose_xmpp_errors:improper_addressing(Msg));
 handle_stream_start(D0, Attrs, _State) ->
     Info = #{location => ?LOCATION, last_event => {stream_start, Attrs}},
     stream_start_error(D0, Info, mongoose_xmpp_errors:invalid_namespace()).
@@ -210,7 +216,7 @@ handle_starttls(#s2s_data{socket = TcpSocket,
                                     streamid = mongoose_bin:gen_from_crypto()},
             {next_state, {wait_for_stream, stream_start}, NewData, state_timeout(LOpts)};
         {error, already_tls_connection} ->
-            ErrorStanza = mongoose_xmpp_errors:bad_request(Data#s2s_data.lang, <<"bad_config">>),
+            ErrorStanza = mongoose_xmpp_errors:bad_request(<<"bad_config">>),
             Err = jlib:make_error_reply(El, ErrorStanza),
             send_xml(Data, Err),
             {stop, {shutdown, starttls_error}};
@@ -324,7 +330,8 @@ route_incoming_stanza(Data, El, RemoteJid, LocalJid) ->
                              lserver => LLocalServer,
                              element => El,
                              from_jid => RemoteJid,
-                             to_jid => LocalJid}),
+                             to_jid => LocalJid,
+                             origin => xmpp_s2s}),
     case is_s2s_authenticated_or_connected(Data, FromTo) of
         true ->
             route_stanza(Acc),
@@ -336,10 +343,8 @@ route_incoming_stanza(Data, El, RemoteJid, LocalJid) ->
 
 -spec route_stanza(mongoose_acc:t()) -> any().
 route_stanza(Acc) ->
-    From = mongoose_acc:from_jid(Acc),
-    To = mongoose_acc:to_jid(Acc),
     Acc1 = mongoose_hooks:s2s_receive_packet(Acc),
-    ejabberd_router:route(From, To, Acc1).
+    mongoose_router:route(Acc1).
 
 -spec is_s2s_authenticated_or_connected(data(), ejabberd_s2s:fromto()) -> boolean().
 is_s2s_authenticated_or_connected(Data, FromTo) ->
@@ -557,7 +562,7 @@ match_labels([DL | DLabels], [PL | PLabels]) ->
                                  orelse (C == $-) orelse (C == $*)
                    end, PLlist) of
         true ->
-            Regexp = xmerl_regexp:sh_to_awk(PLlist),
+            Regexp = mongoose_lib:sh_to_awk(PLlist),
             case re:run(binary_to_list(DL), Regexp, [{capture, none}]) of
                 match ->
                     match_labels(DLabels, PLabels);

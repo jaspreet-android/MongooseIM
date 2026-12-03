@@ -93,7 +93,8 @@ Please refer to the [RDBMS options](outgoing-connections.md#rdbms-options) for m
 
 **Version notice**
 
-The required minimum version of MySQL is `8.0` because MongooseIM uses the JSON data type and the `INSERT INTO ... AS ...` query syntax.
+The required minimum version of MySQL is `8.0.14` because MongooseIM uses the JSON data type,
+the `INSERT INTO ... AS ...` query syntax, and lateral derived tables.
 
 ### PostgreSQL
 
@@ -121,7 +122,7 @@ psql -h localhost -U user -q -d mongooseim -f pg.sql
 ```
 You should also configure the Postgres database in the `mongooseim.toml` file.
 Please refer to the [RDBMS options](outgoing-connections.md#rdbms-options)
-and [general database options](general.md#database-settings)
+and [general pool options](outgoing-connections.md#general-pool-options)
 for more information.
 
 ### CockroachDB
@@ -150,7 +151,7 @@ psql -h localhost -U user -p 26257 -q -d mongooseim -f cockroachdb.sql
 ```
 You should also configure the CockroachDB database in the `mongooseim.toml` file.
 Please refer to the [RDBMS options](outgoing-connections.md#rdbms-options)
-and [general database options](general.md#database-settings)
+and [general pool options](outgoing-connections.md#general-pool-options)
 for more information.
 
 ## NoSQL

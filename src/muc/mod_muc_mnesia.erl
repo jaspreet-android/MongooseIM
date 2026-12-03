@@ -31,7 +31,9 @@
          store_room/4,
          restore_room/3,
          forget_room/3,
+         remove_user/5,
          get_rooms/2,
+         get_user_rooms/4,
          can_use_nick/4,
          get_nick/3,
          set_nick/4,
@@ -40,6 +42,8 @@
 -include("mongoose.hrl").
 -include("jlib.hrl").
 -include("mod_muc.hrl").
+
+-type muc_host() :: jid:server().
 
 -record(muc_registered, {
             us_host    :: {US :: jid:simple_bare_jid(), MucHost :: jid:lserver()} | '$1',
@@ -77,7 +81,7 @@ store_room(HostType, MucHost, RoomName, Opts) ->
 restore_room(HostType, MucHost, RoomName) ->
     try mnesia:dirty_read(muc_room, {RoomName, MucHost}) of
         [#muc_room{opts = Opts}] ->
-            {ok, Opts};
+            {ok, filter_room_opts(Opts)};
         [] ->
             {error, room_not_found};
         Other ->
@@ -88,6 +92,39 @@ restore_room(HostType, MucHost, RoomName) ->
                      class => Class, reason => Reason, stacktrace => Stacktrace}),
         {error, {Class, Reason}}
     end.
+
+filter_room_opts(Opts) ->
+    lists:filter(fun is_known_room_opt/1, Opts).
+
+is_known_room_opt({Key, _}) ->
+    lists:member(Key, known_room_opt_keys());
+is_known_room_opt(_Other) ->
+    false.
+
+known_room_opt_keys() ->
+    [title,
+     description,
+     allow_change_subj,
+     allow_query_users,
+     allow_private_messages,
+     allow_visitor_status,
+     allow_visitor_nickchange,
+     public,
+     public_list,
+     persistent,
+     moderated,
+     members_by_default,
+     members_only,
+     allow_user_invites,
+     allow_multiple_sessions,
+     password_protected,
+     password,
+     anonymous,
+     max_users,
+     maygetmemberlist,
+     subject,
+     subject_author,
+     affiliations].
 
 -spec forget_room(mongooseim:host_type(), jid:server(), mod_muc:room()) ->
     ok | {error, term()}.
@@ -106,6 +143,19 @@ forget_room(HostType, MucHost, RoomName) ->
             {error, Result}
     end.
 
+-spec remove_user(mongooseim:host_type(), mod_muc:room(), muc_host(), jid:luser(), jid:lserver()) -> ok.
+remove_user(HostType, RoomName, MucHost, UserU, UserS) ->
+    case restore_room(HostType, MucHost, RoomName) of
+        {ok, Opts} ->
+            Affs = proplists:get_value(affiliations, Opts, []),
+            Matcher = fun({{U, S, _}, _}) -> {U, S} /= {UserU, UserS} end,
+            Affs1 = lists:filter(Matcher, Affs),
+            Opts1 = [{affiliations, Affs1} | proplists:delete(affiliations, Opts)],
+            store_room(HostType, MucHost, RoomName, Opts1);
+        {error, room_not_found} ->
+            ok
+    end.
+
 get_rooms(HostType, MucHost) ->
     Query = [{#muc_room{name_host = {'_', MucHost}, _ = '_'},
              [],
@@ -118,6 +168,16 @@ get_rooms(HostType, MucHost) ->
                      class => Class, reason => Reason, stacktrace => Stacktrace}),
         {error, {Class, Reason}}
     end.
+
+-spec get_user_rooms(mongooseim:host_type(), muc_host(), jid:luser(), jid:lserver()) -> {ok, [#muc_room{}]}.
+get_user_rooms(HostType, MucHost, UserU, UserS) ->
+    {ok, Rooms} = get_rooms(HostType, MucHost),
+    {ok, lists:filter(fun(Room) -> has_user(UserU, UserS, Room) end, Rooms)}.
+
+has_user(UserU, UserS, #muc_room{opts = Opts}) ->
+    Affs = proplists:get_value(affiliations, Opts, []),
+    Matcher = fun({{U, S, _}, _}) -> {U, S} == {UserU, UserS} end,
+    lists:any(Matcher, Affs).
 
 -spec can_use_nick(mongooseim:host_type(), jid:server(),
                    jid:jid(), mod_muc:nick()) -> boolean().

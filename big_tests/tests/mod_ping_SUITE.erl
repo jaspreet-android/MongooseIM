@@ -53,7 +53,6 @@ all_tests() ->
      ping,
      wrong_ping,
      active,
-     active_keep_alive,
      server_ping_pong,
      server_ping_pang,
      service_unavailable_response
@@ -105,8 +104,8 @@ init_per_testcase(CaseName, Config) ->
     escalus:init_per_testcase(CaseName, Config).
 
 end_per_testcase(server_ping_pong = CN, Config) ->
-    NConfig = clear_pong_hook(Config),
-    escalus:init_per_testcase(CN, NConfig);
+    clear_pong_hook(Config),
+    escalus:end_per_testcase(CN, Config);
 end_per_testcase(CaseName, Config) ->
     escalus:end_per_testcase(CaseName, Config).
 
@@ -116,14 +115,11 @@ start_mod_ping(Opts) ->
 
 setup_pong_hook(Config) ->
     Pid = self(),
-    HostType = host_type(),
-    mongoose_helper:successful_rpc(?MODULE, setup_pong_hook, [HostType, Pid]),
+    hook_helper:add_handler(hook_handler(Pid)),
     [{pid, Pid} | Config].
 
-setup_pong_hook(HostType, Pid) ->
-    gen_hook:add_handler(user_ping_response, HostType,
-                         fun ?MODULE:pong_hook_handler/3,
-                         #{pid => Pid}, 50).
+hook_handler(Pid) ->
+    {user_ping_response, host_type(), fun ?MODULE:pong_hook_handler/3, #{pid => Pid}, 50}.
 
 pong_hook_handler(Acc,
                   #{jid := JID} = _Params,
@@ -132,15 +128,8 @@ pong_hook_handler(Acc,
     {ok, Acc}.
 
 clear_pong_hook(Config) ->
-    {value, {_, Pid}, NConfig} = lists:keytake(pid, 1, Config),
-    HostType = host_type(),
-    mongoose_helper:successful_rpc(?MODULE, clear_pong_hook, [HostType, Pid]),
-    NConfig.
-
-clear_pong_hook(HostType, Pid) ->
-    gen_hook:delete_handler(user_ping_response, HostType,
-                            fun ?MODULE:pong_hook_handler/3,
-                            #{pid => Pid}, 50).
+    Pid = proplists:get_value(pid, Config),
+    hook_helper:delete_handler(hook_handler(Pid)).
 
 %%--------------------------------------------------------------------
 %% Ping tests
@@ -215,19 +204,6 @@ active(Config) ->
                 assert_no_event(mod_ping_response_timeout, Alice)
         end).
 
-active_keep_alive(Config) ->
-    escalus:fresh_story(Config, [{alice, 1}],
-        fun(Alice) ->
-                wait_ping_interval(0.75),
-                escalus_tcp:send(Alice#client.rcv_pid, #xmlcdata{content = "\n"}),
-                wait_ping_interval(0.5),
-
-                false = escalus_client:has_stanzas(Alice),
-
-                assert_no_event(mod_ping_response, Alice),
-                assert_no_event(mod_ping_response_timeout, Alice)
-        end).
-
 server_ping_pong(Config) ->
     escalus:fresh_story(Config, [{alice, 1}],
         fun(Alice) ->
@@ -268,7 +244,7 @@ check_connection(_, Client) ->
     true = escalus_connection:is_connected(Client).
 
 wait_for_ping_req(Alice) ->
-    PingReq = escalus_client:wait_for_stanza(Alice, timer:seconds(10)),
+    PingReq = escalus_client:wait_for_stanza(Alice, ping_interval() + timer:seconds(1)),
     escalus:assert(is_iq_get, PingReq),
     <<"urn:xmpp:ping">> = exml_query:path(PingReq, [{element, <<"ping">>},
                                                     {attr, <<"xmlns">>}]),

@@ -33,10 +33,24 @@ input(<<"MUCAffiliation">>, <<"ADMIN">>) -> {ok, admin};
 input(<<"MUCAffiliation">>, <<"OWNER">>) -> {ok, owner};
 input(<<"PrivacyClassificationTags">>, Name) -> {ok, Name};
 input(<<"TelephoneTags">>, Name) -> {ok, Name};
-input(<<"LogLevel">>, Name) -> {ok, binary_to_atom(string:lowercase(Name))};
-input(<<"MetricType">>, Name) -> {ok, Name}.
+input(<<"LogLevel">>, <<"NONE">>) -> {ok, none};
+input(<<"LogLevel">>, <<"EMERGENCY">>) -> {ok, emergency};
+input(<<"LogLevel">>, <<"ALERT">>) -> {ok, alert};
+input(<<"LogLevel">>, <<"CRITICAL">>) -> {ok, critical};
+input(<<"LogLevel">>, <<"ERROR">>) -> {ok, error};
+input(<<"LogLevel">>, <<"WARNING">>) -> {ok, warning};
+input(<<"LogLevel">>, <<"NOTICE">>) -> {ok, notice};
+input(<<"LogLevel">>, <<"INFO">>) -> {ok, info};
+input(<<"LogLevel">>, <<"DEBUG">>) -> {ok, debug};
+input(<<"LogLevel">>, <<"ALL">>) -> {ok, all};
+input(<<"BroadcastRecipientGroup">>, <<"ALL_USERS_IN_DOMAIN">>) -> {ok, all_users_in_domain};
+input(<<"MetricType">>, Name) -> {ok, Name};
+input(<<"PepAccessModel">>, <<"OPEN">>) -> {ok, open};
+input(<<"PepAccessModel">>, <<"PRESENCE">>) -> {ok, presence}.
 
 output(<<"DomainStatus">>, Type) ->
+    {ok, string:uppercase(atom_to_binary(Type))};
+output(<<"DomainType">>, Type) ->
     {ok, string:uppercase(atom_to_binary(Type))};
 output(<<"PresenceShow">>, Show) ->
     {ok, string:uppercase(Show)};
@@ -57,7 +71,7 @@ output(<<"ContactSub">>, Type) when Type =:= both;
                                     Type =:= to;
                                     Type =:= none ->
     {ok, string:uppercase(atom_to_binary(Type))};
-output(<<"ContactAsk">>, Type) when Type =:= subscrube;
+output(<<"ContactAsk">>, Type) when Type =:= subscribe;
                                     Type =:= unsubscribe;
                                     Type =:= in;
                                     Type =:= out;
@@ -73,5 +87,11 @@ output(<<"EmailTags">>, Name) -> {ok, Name};
 output(<<"PrivacyClassificationTags">>, Name) -> {ok, Name};
 output(<<"LogLevel">>, Name) -> {ok, string:uppercase(atom_to_binary(Name))};
 output(<<"TelephoneTags">>, Name) -> {ok, Name};
+output(<<"BroadcastRecipientGroup">>, all_users_in_domain) -> {ok, <<"ALL_USERS_IN_DOMAIN">>};
+output(<<"BroadcastJobState">>, running) -> {ok, <<"RUNNING">>};
+output(<<"BroadcastJobState">>, finished) -> {ok, <<"FINISHED">>};
+output(<<"BroadcastJobState">>, abort_error) -> {ok, <<"ABORT_ERROR">>};
+output(<<"BroadcastJobState">>, abort_admin) -> {ok, <<"ABORT_ADMIN">>};
 output(<<"MetricType">>, Type) -> {ok, Type};
-output(<<"StatusCode">>, Code) -> {ok, Code}.
+output(<<"StatusCode">>, Code) -> {ok, Code};
+output(<<"PepAccessModel">>, Model) -> {ok, string:uppercase(atom_to_binary(Model))}.

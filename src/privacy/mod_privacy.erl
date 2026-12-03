@@ -237,8 +237,7 @@ do_user_send_iq(Acc1, StateData, HostType, #iq{type = Type, sub_el = SubEl} = IQ
     Acc2 = process_privacy_iq(Acc1, HostType, Type, ToJid, StateData),
     Res = mongoose_acc:get(hook, result,
                            {error, mongoose_xmpp_errors:feature_not_implemented(
-                                     <<"en">>, <<"Failed to handle the privacy IQ request in
-                                                         c2s">>)}, Acc2),
+                                     <<"Failed to handle the privacy IQ request in c2s">>)}, Acc2),
     IQRes = case Res of
                 {result, Result} ->
                     IQ#iq{type = result, sub_el = Result};
@@ -247,7 +246,7 @@ do_user_send_iq(Acc1, StateData, HostType, #iq{type = Type, sub_el = SubEl} = IQ
                 {error, Error} ->
                     IQ#iq{type = error, sub_el = [SubEl, Error]}
             end,
-    ejabberd_router:route(ToJid, FromJid, Acc2, jlib:iq_to_xml(IQRes)),
+    mongoose_router:route(mongoose_acc:update(ToJid, FromJid, jlib:iq_to_xml(IQRes), Acc2)),
     {stop, Acc2}.
 
 -spec handle_new_privacy_list(
@@ -329,7 +328,7 @@ send_unavail_if_newly_blocked(Acc, Jid, ContactJID, OldList, NewList, StateData)
     do_send_unavail_if_newly_blocked(Acc, OldResult, NewResult, Jid, ContactJID, Packet).
 
 do_send_unavail_if_newly_blocked(Acc, allow, deny, From, To, Packet) ->
-    ejabberd_router:route(From, To, Acc, Packet);
+    mongoose_router:route(mongoose_acc:update(From, To, Packet, Acc));
 do_send_unavail_if_newly_blocked(Acc, _, _, _, _, _) ->
     Acc.
 
@@ -362,7 +361,7 @@ send_back_error(Acc1, ErrorType, send) ->
     {From, To, _El} = mongoose_acc:packet(Acc2),
     Error = mongoose_xmpp_errors:ErrorType(),
     {Acc3, Err} = jlib:make_error_reply(Acc2, Error),
-    ejabberd_router:route(To, From, Acc3, Err),
+    mongoose_router:route(mongoose_acc:update(To, From, Err, Acc3)),
     Acc3;
 send_back_error(Acc, _, _) ->
     Acc.
@@ -438,7 +437,7 @@ process_lists_get(Acc, HostType, LUser, LServer, Active) ->
     end.
 
 process_list_get(_Acc, _HostType, _LUser, _LServer, undefined) ->
-    {error, mongoose_xmpp_errors:bad_request(<<"en">>, <<"name attribute is missing">>)};
+    {error, mongoose_xmpp_errors:bad_request(<<"name attribute is missing">>)};
 process_list_get(Acc, HostType, LUser, LServer, Name) ->
     case mod_privacy_backend:get_privacy_list(HostType, LUser, LServer, Name) of
         {ok, List} ->
@@ -454,7 +453,7 @@ process_list_get(Acc, HostType, LUser, LServer, Name) ->
 
 -spec process_iq_set(Acc, Params, Extra) -> {ok, Acc} when
     Acc :: mongoose_acc:t(),
-    Params :: #{from := jid:jid(), iq := jlib:iq()},
+    Params :: #{from := jid:jid(), iq := #iq{}},
     Extra :: gen_hook:extra().
 process_iq_set(Acc,
                #{from := From, iq := #iq{xmlns = ?NS_PRIVACY, sub_el = SubEl}},
@@ -564,7 +563,7 @@ is_item_needdb(#listitem{type = subscription}) -> true;
 is_item_needdb(#listitem{type = group})        -> true;
 is_item_needdb(_)                              -> false.
 
--spec get_user_list(Acc, Params, Extra) -> {ok, Acc} when
+-spec get_user_list(Acc, Params, Extra) -> {ok, #userlist{}} when
     Acc :: mongoose_privacy:userlist(),
     Params :: #{jid := jid:jid()},
     Extra :: gen_hook:extra().

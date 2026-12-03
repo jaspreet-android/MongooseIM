@@ -31,13 +31,16 @@
          change_subject/1,
          change_roomname/1,
          all_can_configure/1,
+         all_can_configure_opt/1,
          set_config_deny/1,
          get_room_config/1,
          custom_default_config_works/1,
          get_room_occupants/1,
          get_room_info/1,
          leave_room/1,
-         change_other_aff_deny/1
+         change_other_aff_deny/1,
+         all_can_invite/1,
+         all_can_invite_opt/1
         ]).
 -export([ % owner
          create_room/1,
@@ -57,6 +60,9 @@
          explicit_owner_change/1,
          explicit_owner_handover/1,
          implicit_owner_change/1,
+         implicit_owner_change_no_promotion/1,
+         implicit_destroy_room/1,
+         implicit_destroy_room_no_promotion/1,
          edge_case_owner_change/1,
          adding_wrongly_named_user_triggers_infinite_loop/1
         ]).
@@ -76,9 +82,8 @@
          init_per_group/2, end_per_group/2,
          init_per_testcase/2, end_per_testcase/2]).
 
--import(escalus_ejabberd, [rpc/3]).
 -import(muc_helper, [foreach_occupant/3, foreach_recipient/2]).
--import(distributed_helper, [subhost_pattern/1]).
+-import(distributed_helper, [mim/0, rpc/4, subhost_pattern/1]).
 -import(domain_helper, [host_type/0, domain/0]).
 -import(muc_light_helper, [
                            bin_aff_users/1,
@@ -158,13 +163,16 @@ groups() ->
                                  change_subject,
                                  change_roomname,
                                  all_can_configure,
+                                 all_can_configure_opt,
                                  set_config_deny,
                                  get_room_config,
                                  custom_default_config_works,
                                  get_room_occupants,
                                  get_room_info,
                                  leave_room,
-                                 change_other_aff_deny
+                                 change_other_aff_deny,
+                                 all_can_invite,
+                                 all_can_invite_opt
                                 ]},
          {owner, [sequence], [
                               create_room,
@@ -184,6 +192,9 @@ groups() ->
                               explicit_owner_handover,
                               multiple_owner_change,
                               implicit_owner_change,
+                              implicit_owner_change_no_promotion,
+                              implicit_destroy_room,
+                              implicit_destroy_room_no_promotion,
                               edge_case_owner_change,
                               adding_wrongly_named_user_triggers_infinite_loop
                              ]},
@@ -257,12 +268,17 @@ init_per_testcase(CaseName, Config) when CaseName =:= disco_features_with_mam;
             escalus:init_per_testcase(CaseName, Config)
     end;
 init_per_testcase(CaseName, Config) ->
+    expect_errors(CaseName),
     dynamic_modules:ensure_modules(host_type(), required_modules(CaseName)),
     case lists:member(CaseName, ?ROOM_LESS_CASES) of
         false -> create_room(?ROOM, ?MUCHOST, alice, [bob, kate], Config, ver(1));
         _ -> ok
     end,
     escalus:init_per_testcase(CaseName, Config).
+
+expect_errors(create_existing_room_deny) ->
+    cth_error_report:expect({what, rdbms_sql_transaction_restarts_exceeded});
+expect_errors(_) -> ok.
 
 end_per_testcase(CaseName, Config) ->
     muc_light_helper:clear_db(host_type()),
@@ -292,6 +308,16 @@ muc_light_opts(CaseName) when CaseName =:= disco_rooms_empty_page_infinity;
     #{rooms_per_page => infinity};
 muc_light_opts(all_can_configure) ->
     #{all_can_configure => true};
+muc_light_opts(all_can_configure_opt) ->
+    #{config_schema => [{<<"all_can_configure">>, false, all_can_configure, boolean},
+                        {<<"roomname">>, <<"Untitled">>, roomname, binary},
+                        {<<"subject">>, <<>>, subject, binary}]};
+muc_light_opts(all_can_invite) ->
+    #{all_can_invite => true};
+muc_light_opts(all_can_invite_opt) ->
+    #{config_schema => [{<<"all_can_invite">>, false, all_can_invite, boolean},
+                        {<<"roomname">>, <<"Untitled">>, roomname, binary},
+                        {<<"subject">>, <<>>, subject, binary}]};
 muc_light_opts(create_room_with_equal_occupants) ->
     #{equal_occupants => true};
 muc_light_opts(rooms_per_user) ->
@@ -304,6 +330,9 @@ muc_light_opts(blocking_disabled) ->
     #{blocking => false};
 muc_light_opts(multiple_owner_change) ->
     #{allow_multiple_owners => true};
+muc_light_opts(CaseName) when CaseName =:= implicit_owner_change_no_promotion;
+                              CaseName =:= implicit_destroy_room_no_promotion ->
+    #{promote_on_last_owner_leave => false};
 muc_light_opts(_) ->
     #{}.
 
@@ -326,7 +355,7 @@ common_muc_light_opts() ->
 
 removing_users_from_server_triggers_room_destruction(Config) ->
     escalus:delete_users(Config, escalus:get_users([carol])),
-    {error, not_exists} = rpc(mod_muc_light_db_backend, get_info, [host_type(), {?ROOM, ?MUCHOST}]).
+    {error, not_exists} = rpc(mim(), mod_muc_light_db_backend, get_info, [host_type(), {?ROOM, ?MUCHOST}]).
 
 %% ---------------------- Disco ----------------------
 
@@ -564,6 +593,21 @@ all_can_configure(Config) ->
             foreach_occupant([Alice, Bob, Kate], Stanza, config_msg_verify_fun(ConfigChange))
         end).
 
+all_can_configure_opt(Config) ->
+    escalus:story(Config, [{alice, 1}, {bob, 1}, {kate, 1}], fun(Alice, Bob, Kate) ->
+            RoomNameChange = [{<<"roomname">>, <<"new subject">>}],
+            RoomNameStanza = stanza_config_set(?ROOM, RoomNameChange),
+            escalus:send(Kate, RoomNameStanza),
+            escalus:assert(is_error, [<<"cancel">>, <<"not-allowed">>],
+                           escalus:wait_for_stanza(Kate)),
+            verify_no_stanzas([Alice, Bob, Kate]),
+
+            AllCanConfigureChange = [{<<"all_can_configure">>, <<"true">>}],
+            change_room_config(Alice, [Alice, Bob, Kate], AllCanConfigureChange),
+            
+            foreach_occupant([Alice, Bob, Kate], RoomNameStanza, config_msg_verify_fun(RoomNameChange))
+        end).
+
 set_config_deny(Config) ->
     escalus:story(Config, [{alice, 1}, {bob, 1}, {kate, 1}], fun(Alice, Bob, Kate) ->
             ConfigChange = [{<<"roomname">>, <<"new subject">>}],
@@ -632,7 +676,7 @@ leave_room(Config) ->
               end, {?DEFAULT_AFF_USERS, []}, [Alice, Bob, Kate]),
 
             % Now we verify that room is removed from DB
-            {error, not_exists} = rpc(mod_muc_light_db_backend, get_info, [host_type(), {?ROOM, ?MUCHOST}])
+            {error, not_exists} = rpc(mim(), mod_muc_light_db_backend, get_info, [host_type(), {?ROOM, ?MUCHOST}])
         end).
 
 change_other_aff_deny(Config) ->
@@ -654,6 +698,47 @@ change_other_aff_deny(Config) ->
                            escalus:wait_for_stanza(Kate)),
 
             verify_no_stanzas([Alice, Bob, Kate, Mike])
+        end).
+
+all_can_invite(Config) ->
+    escalus:story(Config, [{alice, 1}, {bob, 1}, {kate, 1}, {mike, 1}],
+                  fun(Alice, Bob, Kate, Mike) ->
+            AffUsersChanges1 = [{Bob, none}],
+            escalus:send(Kate, stanza_aff_set(?ROOM, AffUsersChanges1)),
+            escalus:assert(is_error, [<<"cancel">>, <<"not-allowed">>],
+                           escalus:wait_for_stanza(Kate)),
+
+            AffUsersChanges2 = [{Alice, member}, {Kate, owner}],
+            escalus:send(Kate, stanza_aff_set(?ROOM, AffUsersChanges2)),
+            escalus:assert(is_error, [<<"cancel">>, <<"not-allowed">>],
+                           escalus:wait_for_stanza(Kate)),
+
+            AffUsersChanges3 = [{Mike, member}],
+            escalus:send(Kate, stanza_aff_set(?ROOM, AffUsersChanges3)),
+            verify_aff_bcast([{Alice, owner}, {Bob, member}, {Kate, member}, {Mike, member}],
+                             AffUsersChanges3),
+            escalus:assert(is_iq_result,
+                           escalus:wait_for_stanza(Kate))
+        end).
+
+all_can_invite_opt(Config) ->
+    escalus:story(Config, [{alice, 1}, {bob, 1}, {kate, 1}, {mike, 1}],
+                  fun(Alice, Bob, Kate, Mike) ->
+            AffUsersChanges1 = [{Mike, member}],
+            escalus:send(Kate, stanza_aff_set(?ROOM, AffUsersChanges1)),
+            escalus:assert(is_error, [<<"cancel">>, <<"not-allowed">>],
+                           escalus:wait_for_stanza(Kate)),
+            verify_no_stanzas([Alice, Bob, Kate, Mike]),
+
+            AllCanConfigureChange = [{<<"all_can_invite">>, <<"true">>}],
+            change_room_config(Alice, [Alice, Bob, Kate], AllCanConfigureChange),
+
+            AffUsersChanges2 = [{Mike, member}],
+            escalus:send(Kate, stanza_aff_set(?ROOM, AffUsersChanges2)),
+            verify_aff_bcast([{Alice, owner}, {Bob, member}, {Kate, member}, {Mike, member}],
+                             AffUsersChanges2),
+            escalus:assert(is_iq_result,
+                           escalus:wait_for_stanza(Kate))
         end).
 
 %% ---------------------- owner ----------------------
@@ -754,9 +839,15 @@ set_partial_config(Config) ->
 
 set_config_with_custom_schema(Config) ->
     escalus:story(Config, [{alice, 1}, {bob, 1}, {kate, 1}], fun(Alice, Bob, Kate) ->
-            ConfigChange = [{<<"background">>, <<"builtin:unicorns">>},
+            ConfigChange = [{<<"encryption">>, <<"omemo">>},
                             {<<"music">>, <<"builtin:rainbow">>}],
-            change_room_config(Alice, [Alice, Bob, Kate], ConfigChange)
+            change_room_config(Alice, [Alice, Bob, Kate], ConfigChange),
+
+            InvalidChange = [{<<"encryption">>, <<"mls">>}],
+            escalus:send(Alice, stanza_config_set(?ROOM, InvalidChange)),
+            escalus:assert(is_error, [<<"modify">>, <<"bad-request">>],
+                           escalus:wait_for_stanza(Alice)),
+            verify_no_stanzas([Alice, Bob, Kate])
         end).
 
 deny_config_change_that_conflicts_with_schema(Config) ->
@@ -832,6 +923,32 @@ implicit_owner_change(Config) ->
             escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice))
         end).
 
+implicit_owner_change_no_promotion(Config) ->
+    escalus:story(Config, [{alice, 1}, {bob, 1}], fun(Alice, Bob) ->
+            AffUsersChanges1 = [{Bob, none}, {Alice, member}],
+            escalus:send(Alice, stanza_aff_set(?ROOM, AffUsersChanges1)),
+            escalus:assert(is_error, [<<"modify">>, <<"bad-request">>],
+                           escalus:wait_for_stanza(Alice))
+        end).
+
+implicit_destroy_room(Config) ->
+    escalus:story(Config, [{alice, 1}, {bob, 1}, {kate, 1}], fun(Alice, Bob, Kate) ->
+            AffUsersChanges1 = [{Bob, none}, {Kate, none}],
+            escalus:send(Alice, stanza_aff_set(?ROOM, AffUsersChanges1)),
+            verify_aff_bcast([{Alice, owner}], AffUsersChanges1),
+            escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice)),
+            AffUsersChanges2 = [{Alice, none}],
+            escalus:send(Alice, stanza_aff_set(?ROOM, AffUsersChanges2)),
+            verify_aff_bcast([], AffUsersChanges2, []),
+            escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice)),
+
+            {error, not_exists} = rpc(mim(), mod_muc_light_db_backend, get_info,
+                                      [host_type(), {?ROOM, ?MUCHOST}])
+        end).
+
+implicit_destroy_room_no_promotion(Config) ->
+    implicit_destroy_room(Config).
+
 edge_case_owner_change(Config) ->
     escalus:story(Config, [{alice, 1}, {bob, 1}, {kate, 1}], fun(Alice, Bob, Kate) ->
             AffUsersChanges1 = [{Alice, member}, {Bob, none}, {Kate, none}],
@@ -851,7 +968,7 @@ adding_wrongly_named_user_triggers_infinite_loop(Config)->
             Resource = <<"res1">>,
             JID = mongoose_helper:make_jid(AUsername, Host, Resource),
             ct:log("JID ~p", [JID]),
-            SessionRecPid = rpc(ejabberd_sm, get_session, [JID]),
+            SessionRecPid = rpc(mim(), ejabberd_sm, get_session, [JID]),
             {session, {_,Pid}, {AUsername, Host, Resource}, _, _, _} = SessionRecPid,
             %% maybe throws exception
             assert_process_memory_not_growing(Pid, 0, 2),
@@ -1168,7 +1285,7 @@ assert_process_memory_not_growing(_, _, Counter) when Counter > 4 ->
 assert_process_memory_not_growing(_, _, Counter) when Counter == 0 ->
     ok;
 assert_process_memory_not_growing(Pid, OldMemory, Counter) ->
-    {memory, Memory} = rpc(erlang, process_info, [Pid, memory]),
+    {memory, Memory} = rpc(mim(), erlang, process_info, [Pid, memory]),
     timer:sleep(1000),
     NewCounter = case Memory =< OldMemory of
                    true ->
@@ -1199,5 +1316,5 @@ assert_cache_event(TS, Count, BinJid, CacheResult) ->
 -spec custom_schema() -> [muc_light_helper:schema_item()].
 custom_schema() ->
     % This list needs to be sorted
-    [{<<"background">>, <<"builtin:hell">>, background, binary},
-     {<<"music">>, <<"builtin:screams">>, music, binary}].
+    [{~"encryption", ~"none", encryption, {enum, [~"none", ~"omemo"]}},
+     {~"music", ~"builtin:screams", music, binary}].

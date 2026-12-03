@@ -9,10 +9,9 @@
          set_vcard/5,
          search/3,
          search_fields/2,
-         search_reported_fields/3]).
+         search_reported_fields/2]).
 
 -include("mongoose.hrl").
--include("jlib.hrl").
 -include("mod_vcard.hrl").
 
 init(_HostType, _Options) ->
@@ -67,28 +66,26 @@ do_search(_, _, #vcard_search{_ = '_'}) ->
     [];
 do_search(HostType, LServer, MatchHeadIn) ->
     MatchHead = MatchHeadIn#vcard_search{us = {'_', LServer}},
-    case catch mnesia:dirty_select(vcard_search,
-        [{MatchHead, [], ['$_']}]) of
-        {'EXIT', Reason} ->
-            ?LOG_ERROR(#{what => vcard_search_failed, server => LServer, host_type => HostType,
-                         reason => Reason}),
-            [];
+    try mnesia:dirty_select(vcard_search, [{MatchHead, [], ['$_']}]) of
         Rs ->
             case mod_vcard:get_results_limit(HostType) of
-                infinity ->
-                    Rs;
-                Val ->
-                    lists:sublist(Rs, Val)
+                infinity -> Rs;
+                Val -> lists:sublist(Rs, Val)
             end
+    catch
+        _:Reason ->
+            ?LOG_ERROR(#{what => vcard_search_failed, server => LServer, host_type => HostType,
+                         reason => Reason}),
+            []
     end.
 
 search_fields(_HostType, _LServer) ->
     mod_vcard:default_search_fields().
 
--spec search_reported_fields(mongooseim:host_type(), jid:lserver(), ejabberd:lang()) ->
+-spec search_reported_fields(mongooseim:host_type(), jid:lserver()) ->
           [mongoose_data_forms:field()].
-search_reported_fields(_HostType, _LServer, Lang) ->
-    mod_vcard:get_default_reported_fields(Lang).
+search_reported_fields(_HostType, _LServer) ->
+    mod_vcard:get_default_reported_fields().
 
 %%--------------------------------------------------------------------
 %% internal

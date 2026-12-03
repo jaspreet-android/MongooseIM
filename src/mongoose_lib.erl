@@ -9,6 +9,10 @@
 %% Busy Wait
 -export([wait_until/2, wait_until/3]).
 -export([parse_ip_netmask/1]).
+% DateTime conversion to RFC 3339
+-export([datetime_to_rfc3339/1]).
+%% Regex
+-export([sh_to_awk/1]).
 
 -export([get_message_type/1, does_local_user_exist/3]).
 
@@ -18,7 +22,7 @@
 
 -ignore_xref([pairs_foreach/2, wait_until/3]).
 
--export_type([microseconds/0]).
+-export_type([microseconds/0, message_type/0]).
 -export([pmap/2, pmap/3]).
 -ignore_xref([pmap/3]).
 
@@ -40,7 +44,7 @@
 -spec log_if_backend_error(V :: any(), % value return by called backend fun
                            Module :: atom(), % caller
                            Line :: integer(),
-                           Args :: any() ) -> ok.
+                           Args :: any()) -> ok.
 log_if_backend_error(ok, _Module, _Line, _Args) -> ok;
 log_if_backend_error({ok, _}, _Module, _Line, _Args) -> ok;
 log_if_backend_error({atomic, _}, _Module, _Line, _Args) -> ok;
@@ -86,7 +90,7 @@ maps_foreach(Fun, Map) when is_function(Fun, 2) ->
 pairs_foreach(Fun, List) when is_function(Fun, 1) ->
     lists:foreach(Fun, List);
 pairs_foreach(Fun, List) when is_function(Fun, 2) ->
-    lists:foreach(fun({K,V}) -> Fun(K,V) end, List).
+    lists:foreach(fun({K, V}) -> Fun(K, V) end, List).
 
 maps_or_pairs_foreach(Fun, Map) when is_map(Map) ->
     maps_foreach(Fun, Map);
@@ -140,9 +144,8 @@ parse_ip_netmask(IPStr, undefined) ->
             error
     end;
 parse_ip_netmask(IPStr, MaskStr) ->
-    case catch list_to_integer(MaskStr) of
-        Mask when is_integer(Mask),
-                  Mask >= 0 ->
+    try list_to_integer(MaskStr) of
+        Mask when Mask >= 0 ->
             case inet_parse:address(IPStr) of
                 {ok, {_, _, _, _} = IP} when Mask =< 32 ->
                     {ok, {IP, Mask}};
@@ -153,7 +156,17 @@ parse_ip_netmask(IPStr, MaskStr) ->
             end;
         _ ->
             error
+    catch
+        _:_ ->
+            error
     end.
+
+%% ------------------------------------------------------------------
+%% DateTime to RFC3339
+%% ------------------------------------------------------------------
+-spec datetime_to_rfc3339(UTCDateTime :: calendar:datetime()) -> RFC3339DateTime :: binary().
+datetime_to_rfc3339({{Y, MM, D}, {H, M, S}}) ->
+    iolist_to_binary(io_lib:format("~B-~2..0B-~2..0BT~2..0B:~2..0B:~2..0BZ", [Y, MM, D, H, M, S])).
 
 %% ------------------------------------------------------------------
 %% does_local_user_exist
@@ -191,7 +204,7 @@ pmap(F, Es) ->
 
 pmap(F, Es, Timeout) ->
     TimerRef = erlang:start_timer(Timeout, self(), pmap_timeout),
-    Running = 
+    Running =
         [spawn_monitor(fun() -> exit({pmap_result, F(E)}) end)
             || E <- Es],
     Result = collect(Running, TimerRef),
@@ -228,3 +241,65 @@ cancel_and_flush_timer(TimerRef) ->
 is_exported(Module, Function, Arity) ->
     code:ensure_loaded(Module),
     erlang:function_exported(Module, Function, Arity).
+
+%% ------------------------------------------------------------------
+%% sh_to_awk (replacement for xmerl_regexp:sh_to_awk)
+%% ------------------------------------------------------------------
+
+%% @doc Convert a shell-style glob pattern to an AWK-style regular expression.
+%% Copied and adapted from xmerl_regexp:sh_to_awk.
+-spec sh_to_awk(string()) -> string().
+sh_to_awk(Sh) -> % Fix the beginning
+    "^(" ++ sh_to_awk_1(Sh).
+
+sh_to_awk_1([$* | Sh]) -> % This matches any string
+    ".*" ++ sh_to_awk_1(Sh);
+sh_to_awk_1([$? | Sh]) -> % This matches any character
+    [$. | sh_to_awk_1(Sh)];
+sh_to_awk_1([$[, $^, $] | Sh]) -> % This takes careful handling
+    "\\^" ++ sh_to_awk_1(Sh);
+%% Must move '^' to end.
+sh_to_awk_1("[^" ++ Sh) ->
+    [$[ | sh_to_awk_2(Sh, true)];
+sh_to_awk_1("[!" ++ Sh) ->
+    "[^" ++ sh_to_awk_2(Sh, false);
+sh_to_awk_1([$[ | Sh]) ->
+    [$[ | sh_to_awk_2(Sh, false)];
+sh_to_awk_1([C | Sh]) ->
+    %% Unspecialise everything else which is not an escape character.
+    case sh_special_char(C) of
+        true -> [$\\, C | sh_to_awk_1(Sh)];
+        false -> [C | sh_to_awk_1(Sh)]
+    end;
+sh_to_awk_1([]) -> % Fix the end
+    ")$".
+
+sh_to_awk_2([$] | Sh], UpArrow) ->
+    [$] | sh_to_awk_3(Sh, UpArrow)];
+sh_to_awk_2(Sh, UpArrow) ->
+    sh_to_awk_3(Sh, UpArrow).
+
+sh_to_awk_3([$] | Sh], true) ->
+    "^]" ++ sh_to_awk_1(Sh);
+sh_to_awk_3([$] | Sh], false) ->
+    [$] | sh_to_awk_1(Sh)];
+sh_to_awk_3([C | Sh], UpArrow) ->
+    [C | sh_to_awk_3(Sh, UpArrow)];
+sh_to_awk_3([], true) ->
+    [$^ | sh_to_awk_1([])];
+sh_to_awk_3([], false) ->
+    sh_to_awk_1([]).
+
+-spec sh_special_char(char()) -> boolean().
+sh_special_char($|) -> true;
+sh_special_char($+) -> true;
+sh_special_char($() -> true;
+sh_special_char($)) -> true;
+sh_special_char($\\) -> true;
+sh_special_char($^) -> true;
+sh_special_char($$) -> true;
+sh_special_char($.) -> true;
+sh_special_char($]) -> true;
+sh_special_char($") -> true;
+sh_special_char(_C) -> false.
+%% *, ?, [ are handled separately, so they are not included here.

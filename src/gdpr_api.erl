@@ -9,6 +9,8 @@
 
 -define(CMD_TIMEOUT, 300000).
 
+-export_type([error_code/0]).
+
 -type error_code() :: user_does_not_exist_error | wrong_filename_error |
                       file_creation_permission_denied_error | location_is_a_directory_error.
 
@@ -110,6 +112,7 @@ remove_tmp_dir(TmpDir) ->
 -type cmd() :: string() | binary().
 -spec run(cmd(), [cmd()], timeout()) -> non_neg_integer() | timeout.
 run(Cmd, Args, Timeout) ->
+    % safe-ignore open_port/2
     Port = erlang:open_port({spawn_executable, Cmd}, [exit_status, {args, Args}]),
     receive
         {Port, {exit_status, ExitStatus}} -> ExitStatus

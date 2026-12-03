@@ -1,3 +1,5 @@
+# mod_muc_light
+
 ## Module Description
 
 This module implements [Multi-User Chat Light](../open-extensions/muc_light.md).
@@ -46,14 +48,6 @@ It means that every occupant will be a `member`, even the room creator.
 !!! Warning
     This option does not implicitly set `all_can_invite` to `true`. 
     If that option is set to `false`, nobody will be able to join the room after the initial creation request.
-
-### `modules.mod_muc_light.legacy_mode`
-  * **Syntax:** boolean
-  * **Default:** `false`
-  * **Example:** `legacy_mode = true`
-
-Enables XEP-0045 compatibility mode. 
-It allows using a subset of classic MUC stanzas with some MUC Light functions limited.
 
 ### `modules.mod_muc_light.rooms_per_user`
   * **Syntax:** positive integer or the string `"infinity"`
@@ -120,9 +114,13 @@ This option may be useful for creating a subset of users with admin rights, inst
 which can be done with the [all_can_configure](#modulesmod_muc_lightall_can_configure) and
 [all_can_invite](#modulesmod_muc_lightall_can_invite) options.
 
-!!! Warning
-    This is a custom option, not compatible with our [MUC Light XEP](../open-extensions/muc_light.md).
-    If a client is adhering to the XEP, its behaviour may be unexpected, and this option should not be enabled.
+### `modules.mod_muc_light.promote_on_last_owner_leave`
+* **Syntax**: boolean
+* **Default**: `true`
+* **Example**: `promote_on_last_owner_leave = false`
+
+When enabled, if the last owner leaves the room, another user is promoted to owner.
+When disabled, if the last owner leaves the room while other members are still present, the operation fails.
 
 ### `modules.mod_muc_light.config_schema`
   * **Syntax:** an array of `config_schema` items, as described below
@@ -145,21 +143,30 @@ which can be done with the [all_can_configure](#modulesmod_muc_lightall_can_conf
           field = "display-lines"
           integer_value = 30
           internal_key = "display_lines"
+
+        [[modules.mod_muc_light.config_schema]]
+          field = "visibility"
+          enum_value = "private"
+          enum_values = ["private", "public"]
 ```
 
-Defines fields allowed in the room configuration.
-
-Each `config_schema` item is a TOML table with the following keys:
+Defines fields allowed in the room configuration. Each `config_schema` item is a TOML table with the following keys:
 
 * `field` - mandatory, non-empty string - field name.
-* `string_value`, `integer_value`, `float_value` - exactly one of them has to be present, depending on the type of the field:
+* `string_value`, `integer_value`, `float_value`, `boolean_value`, `enum_value` - exactly one of them has to be present, defining the field type and default:
     * `string_value` - string,
     * `integer_value` - integer,
-    * `float_value` - floating-point number.
+    * `float_value` - floating-point number,
+    * `boolean_value` - boolean,
+    * `enum_value` - string, one of the values in `enum_values`.
+* `enum_values` - required for enum fields only, a non-empty array of strings specifying the allowed values.
 * `internal_key` - optional, non-empty string - field name used in the internal representation, useful only for debugging or custom applications. By default it is the same as `field`.
 
-!!! WARNING
-    Lack of the `roomname` field will cause room names in Disco results and Roster items be set to the room username.
+The following internal fields are reserved and have special meaning:
+
+* `roomname` (`string_value`) - specifies the room name displayed in Disco results and Roster items. If not configured, the room username is used.
+* `all_can_configure` (`boolean_value`) - overrides the [`all_can_configure`](#modulesmod_muc_lightall_can_configure) module option for the room.
+* `all_can_invite` (`boolean_value`) - overrides the [`all_can_invite`](#modulesmod_muc_lightall_can_invite) module option for the room.
 
 ## Example Configuration
 
@@ -167,7 +174,6 @@ Each `config_schema` item is a TOML table with the following keys:
 [modules.mod_muc_light]
   host = "muclight.example.com"
   equal_occupants = true
-  legacy_mode = true
   rooms_per_user = 10
   blocking = false
   all_can_configure = true
@@ -179,11 +185,11 @@ Each `config_schema` item is a TOML table with the following keys:
   [modules.mod_muc_light.cache_affs]
     time_to_live = 60
 
-  [[modules.mod_muc_light.config_schema]] 
+  [[modules.mod_muc_light.config_schema]]
     field = "roomname"
     string_value = "The Room"
-  
-  [[modules.mod_muc_light.config_schema]] 
+
+  [[modules.mod_muc_light.config_schema]]
     field = "display-lines"
     integer_value = 30
     internal_key = "display_lines"

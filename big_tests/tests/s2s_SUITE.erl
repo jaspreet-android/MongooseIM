@@ -37,7 +37,8 @@ all() ->
      {group, node1_tls_false_node2_tls_required},
      {group, node1_tls_required_node2_tls_false},
 
-     {group, dialback}
+     {group, dialback},
+     {group, proxy_protocol}
     ].
 
 groups() ->
@@ -62,7 +63,10 @@ groups() ->
 
      {start_stream_errors, [parallel], start_stream_error_cases()},
      {start_stream_errors_after_starttls, [parallel], start_stream_error_cases()},
-     {start_stream_errors_after_auth, [parallel], start_stream_error_cases()}
+     {start_stream_errors_after_auth, [parallel], start_stream_error_cases()},
+
+     {proxy_protocol, [], [connect_with_proxy_header,
+                           cannot_connect_without_proxy_header]}
     ].
 
 essentials() ->
@@ -124,30 +128,53 @@ init_per_group(dialback, Config) ->
     %% Tell mnesia that mim and mim2 nodes are clustered
     distributed_helper:add_node_to_cluster(distributed_helper:mim2(), Config);
 init_per_group(both_tls_enforced, Config) ->
-    meck_dns_srv_lookup("fed1", srv_ssl),
+    %% Enforced TLS skips predefined non-TLS addresses, so both nodes resolve each other via DNS
+    mongoose_helper:inject_module(rpc_spec(fed), ?MODULE, reload),
+    meck_dns_srv_lookup(mim, "fed1", fed, srv_ssl),
+    meck_dns_srv_lookup(fed, "localhost", mim, srv_ssl),
     Config1 = s2s_helper:configure_s2s(both_tls_enforced, Config),
     [{requires_tls, group_with_tls(both_tls_enforced)}, {group, both_tls_enforced} | Config1];
 init_per_group(start_stream_errors, Config) ->
+    expect_broken_stream_errors(),
     [{initial_steps, []} | Config];
 init_per_group(start_stream_errors_after_starttls, Config) ->
+    expect_broken_stream_errors(),
     [{initial_steps, [fun s2s_start_stream/2,
                       fun s2s_starttls/2]} | Config];
 init_per_group(start_stream_errors_after_auth, Config) ->
+    expect_broken_stream_errors(),
     [{initial_steps, [fun s2s_start_stream/2,
                       fun s2s_starttls/2,
                       fun s2s_start_stream/2,
                       fun s2s_external_auth/2]} | Config];
+init_per_group(node1_tls_required_trusted_node2_tls_optional = GroupName, Config) ->
+    %% Node1 only trusts its own CA, so it rejects node2's certificate.
+    cth_error_report:expect(~"unknown_ca"),
+    init_per_group_default(GroupName, Config);
+init_per_group(proxy_protocol, Config) ->
+    Listener = s2s_listener(),
+    mongoose_helper:restart_listener(mim(), Listener#{proxy_protocol => true}),
+    [{s2s_listener, Listener} | Config];
 init_per_group(GroupName, Config) ->
+    init_per_group_default(GroupName, Config).
+
+expect_broken_stream_errors() ->
+    cth_error_report:expect(~"s2s_sasl_failure").
+
+init_per_group_default(GroupName, Config) ->
     Config1 = s2s_helper:configure_s2s(GroupName, Config),
     [{requires_tls, group_with_tls(GroupName)}, {group, GroupName} | Config1].
 
 end_per_group(both_tls_enforced, _Config) ->
-    rpc(mim(), meck, unload, []);
+    rpc(mim(), meck, unload, []),
+    rpc(rpc_spec(fed), meck, unload, []);
+end_per_group(proxy_protocol, Config) ->
+    mongoose_helper:restart_listener(mim(), ?config(s2s_listener, Config));
 end_per_group(_GroupName, _Config) ->
     ok.
 
 init_per_testcase(dns_srv_discovery = CaseName, Config) ->
-    meck_dns_srv_lookup("fed2", srv),
+    meck_dns_srv_lookup(mim, "fed2", fed, srv),
     Config1 = escalus_users:update_userspec(Config, alice2, server, <<"fed2">>),
     escalus:init_per_testcase(CaseName, Config1);
 init_per_testcase(dns_ip_discovery = CaseName, Config) ->
@@ -155,7 +182,10 @@ init_per_testcase(dns_ip_discovery = CaseName, Config) ->
         true ->
             {skip, "Test skipped for GH Actions"};
         false ->
-            meck_dns_srv_lookup("fed2", ip),
+            %% fed2 has no SRV record. The A record is mocked and resolves, so
+            %% no address lookup error is expected on top of it.
+            cth_error_report:expect({service, "_xmpp-server._tcp.fed2"}),
+            meck_dns_srv_lookup(mim, "fed2", fed, ip),
             Config1 = escalus_users:update_userspec(Config, alice2, server, <<"fed2">>),
             escalus:init_per_testcase(CaseName, Config1)
     end;
@@ -164,7 +194,9 @@ init_per_testcase(dns_discovery_fail = CaseName, Config) ->
         true ->
             {skip, "Test skipped for GH Actions"};
         false ->
-            meck_dns_srv_lookup("fed3", none),
+            cth_error_report:expect({service, "_xmpp-server._tcp.fed3"}),
+            cth_error_report:expect({server, "fed3"}),
+            meck_dns_srv_lookup(mim, "fed3", fed, none),
             escalus:init_per_testcase(CaseName, Config)
     end;
 init_per_testcase(unknown_domain = CaseName, Config) ->
@@ -172,39 +204,48 @@ init_per_testcase(unknown_domain = CaseName, Config) ->
         true ->
             {skip, "Test skipped for GH Actions"};
         false ->
+            cth_error_report:expect({service, "_xmpp-server._tcp.somebogushost"}),
+            cth_error_report:expect({server, "somebogushost"}),
             escalus:init_per_testcase(CaseName, Config)
     end;
+init_per_testcase(malformed_jid = CaseName, Config) ->
+    cth_error_report:expect({server, "not a jid"}),
+    escalus:init_per_testcase(CaseName, Config);
 init_per_testcase(CaseName, Config) ->
     escalus:init_per_testcase(CaseName, Config).
 
-meck_dns_srv_lookup(Domain, Which) ->
-    FedPort = ct:get_config({hosts, fed, incoming_s2s_port}),
-    ok = rpc(mim(), meck, new, [inet_res, [no_link, unstick, passthrough]]),
-    ok = rpc(mim(), meck, expect, [inet_res, lookup, inet_res_lookup_fun(Domain, FedPort, Which)]).
+meck_dns_srv_lookup(NodeKey, Domain, TargetNodeKey, Which) ->
+    TargetPort = ct:get_config({hosts, TargetNodeKey, incoming_s2s_port}),
+    ok = rpc(rpc_spec(NodeKey), meck, new, [inet_res, [no_link, unstick, passthrough]]),
+    ok = rpc(rpc_spec(NodeKey), meck, expect,
+             [inet_res, lookup, inet_res_lookup_fun(Domain, TargetPort, Which)]).
 
-inet_res_lookup_fun(Domain, FedPort, srv_ssl) ->
-    fun("_xmpps-server._tcp." ++ Domain1, in, srv, _Opts, _Timeout) when Domain1 =:= Domain ->
-            [{30, 0, FedPort, "localhost"}];
-       (Name, Class, Type, Opts, Timeout) ->
-            meck:passthrough([Name, Class, Type, Opts, Timeout])
-    end;
-inet_res_lookup_fun(Domain, FedPort, srv) ->
-    fun("_xmpp-server._tcp." ++ Domain1, in, srv, _Opts, _Timeout) when Domain1 =:= Domain ->
-            [{30, 0, FedPort, "localhost"}];
-       (Name, Class, Type, Opts, Timeout) ->
-            meck:passthrough([Name, Class, Type, Opts, Timeout])
-    end;
-inet_res_lookup_fun(Domain, _FedPort, ip) ->
+inet_res_lookup_fun(Domain, TargetPort, srv_ssl) ->
+    srv_lookup_fun("_xmpps-server._tcp." ++ Domain, TargetPort);
+inet_res_lookup_fun(Domain, TargetPort, srv) ->
+    srv_lookup_fun("_xmpp-server._tcp." ++ Domain, TargetPort);
+inet_res_lookup_fun(Domain, _TargetPort, ip) ->
     fun(Domain1, in, a, _Opts, _Timeout) when Domain1 =:= Domain ->
             [{127, 0, 0, 1}];
        (Name, Class, Type, Opts, Timeout) ->
             meck:passthrough([Name, Class, Type, Opts, Timeout])
     end;
-inet_res_lookup_fun(Domain, _FedPort, none) ->
+inet_res_lookup_fun(Domain, _TargetPort, none) ->
     fun("_xmpp-server._tcp." ++ Domain1, in, srv, _Opts, _Timeout) when Domain1 =:= Domain ->
             {error, nxdomain};
        (Domain1, in, inet, _Opts, _Timeout) when Domain1 =:= Domain ->
             {error, nxdomain};
+       (Name, Class, Type, Opts, Timeout) ->
+            meck:passthrough([Name, Class, Type, Opts, Timeout])
+    end.
+
+srv_lookup_fun(Service, TargetPort) ->
+    fun(Service1, in, srv, _Opts, _Timeout) when Service1 =:= Service ->
+            [{30, 0, TargetPort, "localhost"}];
+       ("localhost", in, a, _Opts, _Timeout) ->
+            [{127, 0, 0, 1}];
+       ("localhost", in, aaaa, _Opts, _Timeout) ->
+            [];
        (Name, Class, Type, Opts, Timeout) ->
             meck:passthrough([Name, Class, Type, Opts, Timeout])
     end.
@@ -227,6 +268,41 @@ end_per_testcase(CaseName, Config) ->
 %%%===================================================================
 %%% Server-to-server communication test
 %%%===================================================================
+
+connect_with_proxy_header(_Config) ->
+    %% GIVEN proxy protocol is enabled on the s2s listener
+
+    %% WHEN a connection arrives with a valid PROXY header
+    Steps = [{mongoose_helper, send_proxy_header}, fun s2s_start_stream/2],
+
+    %% THEN the header is consumed and the stream starts
+    {ok, Client, _Features} = escalus_connection:start(proxied_connection_args(), Steps),
+    escalus_connection:stop(Client).
+
+cannot_connect_without_proxy_header(_Config) ->
+    %% GIVEN proxy protocol is enabled on the s2s listener
+
+    %% WHEN a connection arrives with no PROXY header
+    #{port := Port} = s2s_listener(),
+    {ok, Socket} = gen_tcp:connect("localhost", Port, [binary, {active, false}]),
+    ok = gen_tcp:send(Socket, ~"<stream:stream>"),
+
+    %% THEN it is closed without crashing the connection process
+    ?assertEqual({error, closed}, gen_tcp:recv(Socket, 0, timer:seconds(5))).
+
+%% The listener with proxy protocol enabled is on mim, not on fed1
+proxied_connection_args() ->
+    #{port := Port} = s2s_listener(),
+    [{host, "localhost"},
+     {to_server, "localhost"},
+     {from_server, "fed1"},
+     {port, Port}].
+
+s2s_listener() ->
+    Port = ct:get_config({hosts, mim, incoming_s2s_port}),
+    [Listener] = mongoose_helper:get_listeners(mim(), #{port => Port,
+                                                        module => mongoose_s2s_listener}),
+    Listener.
 
 simple_message(Config) ->
     escalus:fresh_story(Config, [{alice2, 1}, {alice, 1}], fun(Alice2, Alice1) ->

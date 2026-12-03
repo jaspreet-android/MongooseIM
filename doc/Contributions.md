@@ -1,3 +1,5 @@
+# Contributions to the Ecosystem
+
 Our contributions to the ecosystem.
 
 ## Third-party opensource projects
@@ -72,10 +74,6 @@ See [esl/exml](https://github.com/esl/exml) on GitHub for more details.
 XML parsing library in Erlang
 
 [Apache license 2.0](https://github.com/esl/exml/blob/master/LICENSE)
-
-### MongooseICE: ICE (STUN/TURN) server
-
-See [MongooseICE](https://github.com/esl/MongooseICE) on GitHub for more details.
 
 ### MongoosePush: Push notifications server (APNS/FCM)
 

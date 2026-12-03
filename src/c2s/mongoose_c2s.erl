@@ -15,7 +15,7 @@
 %% utils
 -export([start_link/2, start/2, stop/2, exit/2, async/3, async_with_state/3, call/3, cast/3]).
 -export([create_data/1, get_host_type/1, get_lserver/1, get_sid/1, get_jid/1,
-         get_info/1, set_info/2,
+         get_info/1, set_info/2, get_session_priority/1,
          get_mod_state/2, get_listener_opts/1, merge_mod_state/2, remove_mod_state/2,
          get_ip/1, get_socket/1, get_lang/1, get_stream_id/1, hook_arg/5]).
 -export([get_auth_mechs/1, get_auth_mechs_to_announce/1,
@@ -39,7 +39,8 @@
           shaper :: undefined | mongoose_shaper:shaper(),
           listener_opts :: undefined | mongoose_listener:options(),
           state_mod = #{} :: #{module() => term()},
-          info = #{} :: info()
+          info = #{} :: info(),
+          session_priority = 0 :: ejabberd_sm:priority()
          }).
 -type data() :: #c2s_data{}.
 -type maybe_ok() :: ok | {error, atom()}.
@@ -91,12 +92,16 @@ init({Transport, Ref, LOpts}) ->
 handle_event(internal, {connect, {Transport, Ref}}, connect, StateData) ->
     #{shaper := ShaperName, max_stanza_size := MaxStanzaSize} = LOpts =
         StateData#c2s_data.listener_opts,
-    C2SSocket = mongoose_xmpp_socket:accept(Transport, c2s, Ref, LOpts),
-    verify_ip_is_not_blacklisted(C2SSocket),
-    {ok, Parser} = exml_stream:new_parser([{max_element_size, MaxStanzaSize}]),
-    Shaper = mongoose_shaper:new(ShaperName),
-    StateData1 = StateData#c2s_data{socket = C2SSocket, parser = Parser, shaper = Shaper},
-    {next_state, {wait_for_stream, stream_start}, StateData1, state_timeout(LOpts)};
+    case mongoose_xmpp_socket:accept(Transport, c2s, Ref, LOpts) of
+        {error, Reason} ->
+            {stop, {shutdown, Reason}};
+        C2SSocket ->
+            verify_ip_is_not_blacklisted(C2SSocket),
+            {ok, Parser} = exml_stream:new_parser([{max_element_size, MaxStanzaSize}]),
+            Shaper = mongoose_shaper:new(ShaperName),
+            StateData1 = StateData#c2s_data{socket = C2SSocket, parser = Parser, shaper = Shaper},
+            {next_state, {wait_for_stream, stream_start}, StateData1, state_timeout(LOpts)}
+    end;
 
 handle_event(internal, #xmlstreamstart{attrs = Attrs}, {wait_for_stream, StreamState}, StateData) ->
     handle_stream_start(StateData, Attrs, StreamState);
@@ -109,10 +114,13 @@ handle_event(internal, #xmlstreamend{}, _, StateData) ->
     send_trailer(StateData),
     {stop, {shutdown, stream_end}};
 handle_event(internal, #xmlstreamerror{name = <<"element too big">> = Err}, _, StateData) ->
-    c2s_stream_error(StateData, mongoose_xmpp_errors:policy_violation(StateData#c2s_data.lang, Err));
+    c2s_stream_error(StateData, mongoose_xmpp_errors:policy_violation(Err));
 handle_event(internal, #xmlstreamerror{name = Err}, _, StateData) ->
-    c2s_stream_error(StateData, mongoose_xmpp_errors:xml_not_well_formed(StateData#c2s_data.lang, Err));
-handle_event(internal, #xmlel{name = <<"starttls">>} = El, {wait_for_feature_before_auth, SaslAcc, Retries}, StateData) ->
+    c2s_stream_error(StateData, mongoose_xmpp_errors:xml_not_well_formed(Err));
+handle_event(internal,
+             #xmlel{name = <<"starttls">>} = El,
+             {wait_for_feature_before_auth, SaslAcc, Retries},
+             StateData) ->
     case exml_query:attr(El, <<"xmlns">>) of
         ?NS_TLS ->
             handle_starttls(StateData, El, SaslAcc, Retries);
@@ -240,6 +248,10 @@ handle_socket_packet(StateData = #c2s_data{parser = Parser}, Packet) ->
             NextEvent = {next_event, internal, #xmlstreamerror{name = Reason}},
             {keep_state, StateData, NextEvent};
         {ok, NewParser, XmlElements} ->
+            lists:foreach(fun(Element) ->
+                              mongoose_hooks:c2s_debug_traffic(no_acc,
+                                                       {client_to_server, StateData#c2s_data.jid, Element})
+                          end, XmlElements),
             Size = iolist_size(Packet),
             NewStateData = StateData#c2s_data{parser = NewParser},
             handle_socket_elements(NewStateData, XmlElements, Size)
@@ -342,7 +354,7 @@ handle_stream_start(S0, Attrs, StreamState) ->
         {authenticated, ?NS_STREAM, ?XMPP_VERSION, {ok, HostType}} ->
             S = S0#c2s_data{host_type = HostType, lserver = LServer, lang = Lang},
             stream_start_features_after_auth(S);
-        {_, ?NS_STREAM, _Pre1_0, {ok, HostType}} ->
+        {_, ?NS_STREAM, _Pre10, {ok, HostType}} ->
             %% (http://xmpp.org/rfcs/rfc6120.html#streams-negotiation-features)
             S = S0#c2s_data{host_type = HostType, lserver = LServer, jid = From, lang = Lang},
             stream_start_error(S, mongoose_xmpp_errors:unsupported_version());
@@ -398,7 +410,7 @@ handle_starttls(StateData = #c2s_data{socket = TcpSocket,
                                               streamid = new_stream_id()},
             {next_state, {wait_for_stream, stream_start}, NewStateData, state_timeout(LOpts)};
         {error, already_tls_connection} ->
-            ErrorStanza = mongoose_xmpp_errors:bad_request(StateData#c2s_data.lang, <<"bad_config">>),
+            ErrorStanza = mongoose_xmpp_errors:bad_request(<<"bad_config">>),
             Err = jlib:make_error_reply(El, ErrorStanza),
             send_element_from_server_jid(StateData, Err),
             maybe_retry_state(StateData, {wait_for_feature_before_auth, SaslAcc, Retries});
@@ -478,9 +490,8 @@ handle_sasl_failure(#c2s_data{host_type = HostType, lserver = LServer} = StateDa
     maybe_retry_state(StateData, {wait_for_feature_before_auth, NewSaslAcc, Retries}).
 
 -spec handle_sasl_error(data(), mongoose_acc:t(), mongoose_c2s_sasl:error(), retries()) -> fsm_res().
-handle_sasl_error(#c2s_data{lang = Lang} = StateData, _SaslAcc,
-                  #{type := Type, text := Text}, _Retries) ->
-    Error = mongoose_xmpp_errors:Type(Lang, Text),
+handle_sasl_error(StateData, _SaslAcc, #{type := Type, text := Text}, _Retries) ->
+    Error = mongoose_xmpp_errors:Type(Text),
     c2s_stream_error(StateData, Error).
 
 -spec handle_sasl_abort(data(), mongoose_acc:t(), retries()) -> fsm_res().
@@ -620,12 +631,12 @@ maybe_retry_state(StateData = #c2s_data{listener_opts = LOpts}, C2SState) ->
 -spec handle_cast(data(), state(), term()) -> fsm_res().
 handle_cast(StateData, _C2SState, {exit, {replaced, _} = Reason}) ->
     ReasonText = <<"Replaced by new connection">>,
-    StreamConflict = mongoose_xmpp_errors:stream_conflict(StateData#c2s_data.lang, ReasonText),
+    StreamConflict = mongoose_xmpp_errors:stream_conflict(ReasonText),
     send_element_from_server_jid(StateData, StreamConflict),
     send_trailer(StateData),
     {stop, {shutdown, Reason}};
 handle_cast(StateData, _C2SState, {exit, Reason}) when is_binary(Reason) ->
-    StreamConflict = mongoose_xmpp_errors:stream_conflict(StateData#c2s_data.lang, Reason),
+    StreamConflict = mongoose_xmpp_errors:stream_conflict(Reason),
     send_element_from_server_jid(StateData, StreamConflict),
     send_trailer(StateData),
     {stop, {shutdown, Reason}};
@@ -759,7 +770,8 @@ handle_foreign_packet(StateData = #c2s_data{host_type = HostType, lserver = LSer
     ?LOG_DEBUG(#{what => packet_before_session_established_sent, packet => El, c2s_pid => self()}),
     ServerJid = jid:make_noprep(<<>>, LServer, <<>>),
     AccParams = #{host_type => HostType, lserver => LServer, location => ?LOCATION,
-                  element => El, from_jid => ServerJid, to_jid => ServerJid},
+                  element => El, from_jid => ServerJid, to_jid => ServerJid,
+                  origin => xmpp_c2s},
     Acc0 = mongoose_acc:new(AccParams),
     HookParams = hook_arg(StateData, C2SState, internal, El, undefined),
     {_, Acc1} = mongoose_c2s_hooks:user_send_xmlel(HostType, Acc0, HookParams),
@@ -799,8 +811,7 @@ handle_stanza_from_client(#c2s_data{host_type = HostType}, HookParams, Acc, _) -
 
 -spec maybe_route(gen_hook:hook_fn_ret(mongoose_acc:t())) -> mongoose_acc:t().
 maybe_route({ok, Acc}) ->
-    {FromJid, ToJid, El} = mongoose_acc:packet(Acc),
-    ejabberd_router:route(FromJid, ToJid, Acc, El),
+    mongoose_router:route(Acc),
     Acc;
 maybe_route({stop, Acc}) ->
     Acc.
@@ -860,17 +871,17 @@ handle_state_after_packet(StateData, C2SState, Acc) ->
                           state(),
                           undefined | mongoose_acc:t(),
                           mongoose_c2s_acc:t()) -> fsm_res().
-handle_state_result(StateData0, _, _, #{c2s_data := MaybeNewFsmData, hard_stop := Reason})
+handle_state_result(StateData0, _, _, #{c2s_data := MaybeNewFsmData, hard_stop := Reason} = C2SAcc)
   when Reason =/= undefined ->
     StateData1 = case MaybeNewFsmData of
                      undefined -> StateData0;
                      _ -> MaybeNewFsmData
                  end,
-    {stop, {shutdown, Reason}, StateData1};
+    {stop, {shutdown, Reason}, apply_session_priority(C2SAcc, StateData1)};
 handle_state_result(StateData0, C2SState, MaybeAcc,
                     #{state_mod := ModuleStates, actions := MaybeActions,
                       c2s_state := MaybeNewFsmState, c2s_data := MaybeNewFsmData,
-                      socket_send := MaybeSocketSend}) ->
+                      socket_send := MaybeSocketSend} = C2SAcc) ->
     NextFsmState = case MaybeNewFsmState of
                        undefined -> C2SState;
                        _ -> MaybeNewFsmState
@@ -879,12 +890,19 @@ handle_state_result(StateData0, C2SState, MaybeAcc,
                      undefined -> StateData0;
                      _ -> MaybeNewFsmData
                  end,
-    StateData2 = case map_size(ModuleStates) of
-                     0 -> StateData1;
-                     _ -> merge_mod_state(StateData1, ModuleStates)
+    StateData2 = apply_session_priority(C2SAcc, StateData1),
+    StateData3 = case map_size(ModuleStates) of
+                     0 -> StateData2;
+                     _ -> merge_mod_state(StateData2, ModuleStates)
                  end,
-    [maybe_send_xml(StateData2, MaybeAcc, Send) || Send <- MaybeSocketSend ],
-    {next_state, NextFsmState, StateData2, MaybeActions}.
+    [maybe_send_xml(StateData3, MaybeAcc, Send) || Send <- MaybeSocketSend ],
+    {next_state, NextFsmState, StateData3, MaybeActions}.
+
+-spec apply_session_priority(mongoose_c2s_acc:t(), data()) -> data().
+apply_session_priority(#{set_priority := Priority}, StateData) ->
+    StateData#c2s_data{session_priority = Priority};
+apply_session_priority(#{}, StateData) ->
+    StateData.
 
 %% @doc This function is executed when c2s receives a stanza from the TCP connection.
 -spec element_to_origin_accum(data(), exml:element()) -> mongoose_acc:t().
@@ -893,7 +911,8 @@ element_to_origin_accum(StateData = #c2s_data{sid = SID, jid = Jid}, El) ->
                    lserver => StateData#c2s_data.lserver,
                    location => ?LOCATION,
                    element => El,
-                   from_jid => Jid},
+                   from_jid => Jid,
+                   origin => xmpp_c2s},
     Params = case exml_query:attr(El, <<"to">>) of
                  undefined -> BaseParams#{ to_jid => jid:to_bare(Jid) };
                  _ToBin -> BaseParams
@@ -934,9 +953,8 @@ bounce_messages(StateData) ->
 
 -spec reroute_one(data(), mongoose_acc:t()) -> mongoose_acc:t().
 reroute_one(#c2s_data{sid = Sid}, Acc) ->
-    {From, To, _El} = mongoose_acc:packet(Acc),
     Acc2 = patch_acc_for_reroute(Acc, Sid),
-    ejabberd_router:route(From, To, Acc2).
+    mongoose_router:route(Acc2).
 
 -spec reroute_buffer(data(), [mongoose_acc:t()]) -> term().
 reroute_buffer(StateData = #c2s_data{host_type = HostType, jid = Jid}, Buffer) ->
@@ -967,7 +985,7 @@ open_session(
                   conn => mongoose_xmpp_socket:get_conn_type(Socket)},
     Info2 = maps:merge(Info, NewFields),
     ReplacedPids = ejabberd_sm:open_session(HostType, Sid, Jid, 0, Info2),
-    {ReplacedPids, StateData#c2s_data{info = Info2}}.
+    {ReplacedPids, StateData#c2s_data{info = Info2, session_priority = 0}}.
 
 -spec close_session(data(), mongoose_acc:t(), term()) -> mongoose_acc:t().
 close_session(#c2s_data{sid = Sid, jid = Jid, info = Info}, Acc, Reason) ->
@@ -1020,7 +1038,8 @@ send_element_from_server_jid(StateData, El) ->
               location => ?LOCATION,
               from_jid => jid:make_noprep(<<>>, StateData#c2s_data.lserver, <<>>),
               to_jid => StateData#c2s_data.jid,
-              element => El}),
+              element => El,
+              origin => server}),
     do_send_element(StateData, Acc, El).
 
 -spec send_acc_from_server_jid(data(), mongoose_acc:t(), exml:element()) -> mongoose_acc:t().
@@ -1039,9 +1058,11 @@ maybe_send_xml(StateData, Acc, ToSend) ->
 
 -spec do_send_element(data(), mongoose_acc:t(), exml:element()) -> mongoose_acc:t().
 do_send_element(StateData = #c2s_data{host_type = undefined}, Acc, El) ->
+    mongoose_hooks:c2s_debug_traffic(Acc, {server_to_client, StateData#c2s_data.jid, El}),
     send_xml(StateData, El),
     Acc;
 do_send_element(StateData = #c2s_data{host_type = HostType}, Acc, #xmlel{} = El) ->
+    mongoose_hooks:c2s_debug_traffic(Acc, {server_to_client, StateData#c2s_data.jid, El}),
     Res = send_xml(StateData, El),
     Acc1 = mongoose_acc:set(c2s, send_result, Res, Acc),
     mongoose_hooks:xmpp_send_element(HostType, Acc1, El).
@@ -1191,6 +1212,10 @@ get_info(#c2s_data{info = Info}) ->
 set_info(StateData, Info) ->
     StateData#c2s_data{info = Info}.
 
+-spec get_session_priority(data()) -> ejabberd_sm:priority().
+get_session_priority(#c2s_data{session_priority = Priority}) ->
+    Priority.
+
 -spec get_lang(data()) -> ejabberd:lang().
 get_lang(#c2s_data{lang = Lang}) ->
     Lang.
@@ -1225,7 +1250,8 @@ merge_states(S0 = #c2s_data{}, S1 = #c2s_data{}) ->
       lserver = S0#c2s_data.lserver,
       jid = S0#c2s_data.jid,
       state_mod = S0#c2s_data.state_mod,
-      info = S0#c2s_data.info
+      info = S0#c2s_data.info,
+      session_priority = S0#c2s_data.session_priority
      }.
 
 %% Instrumentation helpers

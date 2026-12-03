@@ -117,6 +117,9 @@ asngen
 _build
 _checkouts
 
+# SAFE security scanner
+/fingerprint.json
+
 cover_test_preset.log
 get-deps.log
 big_tests/src/mim_ct_rest.erl
@@ -124,18 +127,23 @@ big_tests/src/mim_ct_rest_handler.erl
 big_tests/src/mim_ct_sup.erl
 big_tests/priv/ssl
 big_tests/tests/mongooseimctl_SUITE_data/roster.template
+big_tests/coverage
 test_preset.log
 
 codecov.json
 
 auto_small_tests.spec
 big_tests/auto_big_tests.spec
-*.rpm
 
-tools/pkg/packages/
 tools/xep_tool/xeplist.xml
 
 doc/mongooseim.doap
 doc/user-guide/Supported-XEPs.md
-big_tests/.DS_Store
+doc/supported-xeps.json
+doc/graphql-api/*/
+doc/graphql-api/*.html
+
+.DS_Store
 .vscode
+.venv/
+.tool-versions

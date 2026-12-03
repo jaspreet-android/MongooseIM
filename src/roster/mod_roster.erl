@@ -48,7 +48,6 @@
          instrumentation/1,
          process_iq/5,
          get_roster_entry/4,
-         item_to_map/1,
          set_roster_entry/5,
          remove_from_roster/3,
          item_to_xml/1
@@ -186,11 +185,11 @@ hooks(HostType) ->
 process_iq(Acc, From = #jid{lserver = LServer, luser = LUser},
            To = #jid{lserver = LServer, luser = LUser}, IQ, _Extra) ->
     process_local_iq(Acc, From, To, IQ);
-process_iq(Acc, _From, _To, IQ = #iq{lang = Lang, sub_el = SubEl}, _Extra) ->
+process_iq(Acc, _From, _To, IQ = #iq{sub_el = SubEl}, _Extra) ->
     %% Error type 'forbidden' is specified in Section 2.3.3 of RFC6121 for iq set.
     %% The behaviour is unspecified for iq get, but it makes sense to handle them consistently.
     ErrorMsg = <<"It is forbidden to query the roster of another user">>,
-    ErrorEl = mongoose_xmpp_errors:forbidden(Lang, ErrorMsg),
+    ErrorEl = mongoose_xmpp_errors:forbidden(ErrorMsg),
     {Acc, IQ#iq{type = error, sub_el = [SubEl, ErrorEl]}}.
 
 -spec process_local_iq(mongoose_acc:t(), jid:jid(), jid:jid(), jlib:iq()) ->
@@ -535,7 +534,7 @@ push_item_final(JID, From, Item, RosterVersion) ->
                 [#xmlel{name = <<"query">>,
                         attrs = ExtraAttrs#{<<"xmlns">> => ?NS_ROSTER},
                         children = [item_to_xml(Item)]}]},
-    ejabberd_router:route(From, JID, jlib:iq_to_xml(ResIQ)).
+    mongoose_router:route(mongoose_acc:new(From, JID, jlib:iq_to_xml(ResIQ), ?LOCATION)).
 
 -spec get_subscription_lists(Acc, Params, Extra) -> {ok, Acc} when
     Acc :: mongoose_acc:t(),
@@ -626,7 +625,7 @@ process_subscription(HostType, Direction, JID, ContactJID, Type, Reason) ->
                     PresenceStanza = #xmlel{name = <<"presence">>,
                                             attrs = #{<<"type">> => autoreply_to_type(AutoReply)},
                                             children = []},
-                    ejabberd_router:route(JID, ContactJID, PresenceStanza)
+                    mongoose_router:route(mongoose_acc:new(JID, ContactJID, PresenceStanza, ?LOCATION))
             end,
             case Push of
                 {push, #roster{subscription = none, ask = in}} ->
@@ -852,9 +851,10 @@ send_unsubscribing_presence(From, #roster{ subscription = Subscription } = Item)
     end.
 
 send_presence_type(From, To, Type) ->
-    ejabberd_router:route(From, To,
-                          #xmlel{name = <<"presence">>,
-                                 attrs = #{<<"type">> => Type}, children = []}).
+    Pres = #xmlel{name = <<"presence">>,
+                  attrs = #{<<"type">> => Type},
+                  children = []},
+    mongoose_router:route( mongoose_acc:new(From, To, Pres, ?LOCATION)).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
@@ -974,16 +974,6 @@ get_roster_old(HostType, DestServer, JID) ->
     mongoose_instrument:execute(mod_roster_get, #{host_type => HostType},
                                 #{count => 1, jid => JID}),
     mongoose_hooks:roster_get(A, JID, false).
-
--spec item_to_map(roster()) -> map().
-item_to_map(#roster{} = Roster) ->
-    ContactJid = jid:make_noprep(jid:to_bare(Roster#roster.jid)),
-    ContactName = Roster#roster.name,
-    Subs = Roster#roster.subscription,
-    Groups = Roster#roster.groups,
-    Ask = Roster#roster.ask,
-    #{jid => ContactJid, name => ContactName, subscription => Subs,
-      groups => Groups, ask => Ask}.
 
 -spec config_metrics(mongooseim:host_type()) -> [{gen_mod:opt_key(), gen_mod:opt_value()}].
 config_metrics(HostType) ->

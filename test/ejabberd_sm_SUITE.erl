@@ -473,8 +473,8 @@ unload_meck() ->
     meck:unload(acl),
     meck:unload(gen_hook),
     meck:unload(mongoose_domain_api),
-    catch ets:delete(test_c2s_info),
-    catch meck:unload(mongoose_c2s).
+    try ets:delete(test_c2s_info) catch _:_ -> ok end,
+    try meck:unload(mongoose_c2s) catch _:_ -> ok end.
 
 set_test_case_meck(MaxUserSessions, MeckC2s) ->
     ets:new(test_c2s_info, [public, named_table]),
@@ -495,6 +495,7 @@ do_meck_c2s(true) ->
     meck:expect(mongoose_c2s, async_with_state, fun async_with_state/3),
     meck:expect(mongoose_c2s, get_info, fun get_info/1),
     meck:expect(mongoose_c2s, set_info, fun set_info/2),
+    meck:expect(mongoose_c2s, get_session_priority, [{1, 0}]),
     %% Just return same thing all the time
     meck:expect(mongoose_c2s, get_mod_state, fun(_C2sState, _Mod) -> {error, not_found} end).
 

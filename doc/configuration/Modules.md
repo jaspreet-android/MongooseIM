@@ -1,3 +1,5 @@
+# Options: Extension Modules
+
 MongooseIM provides a wide range of pluggable and configurable modules,
 that implement various features including XEPs.
 For instance `mod_muc` enables Multi-User Chat (group chat),
@@ -59,16 +61,19 @@ It requires [mod_keystore](../modules/mod_keystore.md) as an actual key database
 ### [mod_blocking](../modules/mod_blocking.md)
 Implements [XEP-0191: Blocking Command](http://xmpp.org/extensions/xep-0191.html), a simplified interface to privacy lists.
 
+### [mod_blocklist](../modules/mod_blocklist.md)
+Provides administrative blocklist functionality for banning users from the server.
+
 ### [mod_bind2](../modules/mod_bind2.md)
 Implements [XEP-0386: Bind 2](http://xmpp.org/extensions/xep-0386.html).
 
-### [mod_bosh](../modules/mod_bosh.md)
-Allows users to connect to MongooseIM using BOSH (Bidirectional-streams Over Synchronous HTTP), the HTTP long-polling technique described in [XEP-0124: Bidirectional-streams Over Synchronous HTTP (BOSH)](http://xmpp.org/extensions/xep-0124.html) and [XEP-0206: XMPP Over BOSH](http://xmpp.org/extensions/xep-0206.html).
+### [mod_cache_users](../modules/mod_cache_users.md)
+Caches user information to reduce load on backend storage.
 
 ### [mod_caps](../modules/mod_caps.md)
 Implements [XEP-0115: Entity Capabilities](https://xmpp.org/extensions/xep-0115.html).
 It queries clients for their supported functionalities and caches them in Mnesia.
-This module tightly cooperates with [mod_pubsub](../modules/mod_pubsub.md) in order to deliver [PEP](https://xmpp.org/extensions/xep-0163.html) events to user's subscribers.
+It stores capabilities used for [PEP](https://xmpp.org/extensions/xep-0163.html) notification filtering.
 
 ### [mod_carboncopy](../modules/mod_carboncopy.md)
 Implements [XEP-0280: Message Carbons](http://xmpp.org/extensions/xep-0280.html) in order to keep all IM clients for a user engaged in a real-time conversation by carbon-copying all inbound and outbound messages to all interested resources (Full JIDs).
@@ -78,6 +83,9 @@ Enables the [XEP-0352: Client State Indication](http://xmpp.org/extensions/xep-0
 
 ### [mod_disco](../modules/mod_disco.md)
 Implements [XEP-0030: Service Discovery](http://xmpp.org/extensions/xep-0030.html) for discovering information (capabilities, protocols, features) about other XMPP entities.
+
+### [mod_domain_isolation](../modules/mod_domain_isolation.md)
+Restricts inter-domain communication.
 
 ### [mod_event_pusher](../modules/mod_event_pusher.md)
 A framework module to build other notification-based modules on.
@@ -89,7 +97,7 @@ Allows sending online/offline notifications, chat and groupchat messages as even
 Allows sending presence changes (to available/unavailable), chat and groupchat messages as events to a RabbitMQ server.
 
 #### [mod_event_pusher_push](../modules/mod_event_pusher_push.md)
-Implements [XEP-0357: Push Notifications](https://xmpp.org/extensions/xep-0357.html) to provide push notifications to clients that are temporary unavailable.
+Implements [XEP-0357: Push Notifications](https://xmpp.org/extensions/xep-0357.html) to provide push notifications to clients that are temporarily unavailable or inactive.
 
 #### [mod_event_pusher_http](../modules/mod_event_pusher_http.md)
 Forward events to an external HTTP service.
@@ -98,6 +106,9 @@ This applies to situations such as sending messages or presences to mobile/SMS/e
 ### [mod_extdisco](../modules/mod_extdisco.md)
 Implements [XEP-0215: External Service Discovery](http://xmpp.org/extensions/xep-0215.html) for discovering information about services external to the XMPP network.
 The main use-case is to help discover STUN/TURN servers to allow for negotiating media exchanges.
+
+### [mod_external_filter](../modules/mod_external_filter.md)
+Allows external services to decide whether a message will be delivered.
 
 ### [mod_fast_auth_token](../modules/mod_fast_auth_token.md)
 A module that implements [XEP-0484: Fast Authentication Streamlining Tokens](https://xmpp.org/extensions/xep-0484.html)..
@@ -110,9 +121,6 @@ Implements custom inbox XEP
 
 ### [mod_global_distrib](../modules/mod_global_distrib.md)
 Enables sharing a single XMPP domain between distinct datacenters (**experimental**).
-
-### [mod_jingle_sip](../modules/mod_jingle_sip.md)
-Enables Jingle to SIP and SIP to Jingle translator.
 
 ### [mod_keystore](../modules/mod_keystore.md)
 Serves as a storage for crypto keys for `mod_auth_token`.
@@ -127,9 +135,6 @@ Implements [XEP-0313: Message Archive Management](http://xmpp.org/extensions/xep
 Implements [XEP-0045: Multi-User Chat](http://xmpp.org/extensions/xep-0045.html), for a featureful multi-user text chat (group chat), whereby multiple XMPP users can exchange messages in the context of a chat room.
 It is tightly coupled with user presence in chat rooms.
 
-### [mod_muc_log](../modules/mod_muc_log.md)
-Implements a logging subsystem for [mod_muc](../modules/mod_muc.md).
-
 ### [mod_muc_light](../modules/mod_muc_light.md)
 Implements [XEP Multi-User Chat Light](https://xmpp.org/extensions/inbox/muc-light.html).
 
@@ -142,6 +147,9 @@ Prevents `<service-unavailable/>` error when the message recipient is offline.
 ### [mod_ping](../modules/mod_ping.md)
 Implements [XEP-0199: XMPP Ping](http://xmpp.org/extensions/xep-0199.html), enabling periodic XMPP pings sent to clients and responds to those sent from clients.
 
+### [mod_presence](../modules/mod_presence.md)
+Implements server-side presence handling as specified in [RFC 6121](https://www.rfc-editor.org/rfc/rfc6121).
+
 ### [mod_privacy](../modules/mod_privacy.md)
 This module implements [XEP-0016: Privacy Lists](http://xmpp.org/extensions/xep-0016.html), for enabling or disabling communication with other entities on a network.
 
@@ -149,10 +157,13 @@ This module implements [XEP-0016: Privacy Lists](http://xmpp.org/extensions/xep-
 Implements [XEP-0049: Private XML Storage](http://xmpp.org/extensions/xep-0049.html) to store and query private user data in XML format.
 
 ### [mod_pubsub](../modules/mod_pubsub.md)
+Provides a focused [XEP-0163: Personal Eventing Protocol](https://xmpp.org/extensions/xep-0163.html) implementation for same-server users.
+
+### [mod_pubsub_old](../modules/mod_pubsub_old.md)
 This extension implements [XEP-0060: Publish-Subscribe](http://www.xmpp.org/extensions/xep-0060.html). It is a pluggable implementation using behaviours provided by `node_*.erl` and `nodetree_*.erl` modules.
 
 ### [mod_push_service_mongoosepush](../modules/mod_push_service_mongoosepush.md)
-Handles push notifications generated by [mod_pubsub](../modules/mod_pubsub.md)'s `node_push` and passes them to [MongoosePush](https://github.com/esl/MongoosePush) service.
+Handles push notifications generated by [mod_pubsub_old](../modules/mod_pubsub_old.md)'s `node_push` and passes them to [MongoosePush](https://github.com/esl/MongoosePush) service.
 
 ### [mod_register](../modules/mod_register.md)
 Implements [XEP-0077: In-Band Registration](http://xmpp.org/extensions/xep-0077.html), that enables creating an account and changing the password once connected.
@@ -171,6 +182,12 @@ This module, when enabled, will inject roster entries fetched from LDAP.
 ### [mod_sic](../modules/mod_sic.md)
 Implements [XEP-0279: Server IP Check](http://xmpp.org/extensions/xep-0279.html) that enables a client to discover its external IP address.
 
+### [mod_smart_markers](../modules/mod_smart_markers.md)
+Allows the client to query for the most recent [chat markers](https://xmpp.org/extensions/xep-0333.html).
+
+### [mod_stanzaid](../modules/mod_stanzaid.md)
+Implements [XEP-0359: Unique and Stable Stanza ID](http://xmpp.org/extensions/xep-0359.html) that ensures that every message has a unique stanza id which is known to recipient, used by message archive and possibly other components that need it.
+
 ### [mod_stream_management](../modules/mod_stream_management.md)
 Enables [XEP-0198: Stream Management](http://xmpp.org/extensions/xep-0198.html) functionality that defines the active management of an XML stream between two XMPP entities, including features for stanza acknowledgements and stream resumption.
 
@@ -188,11 +205,8 @@ This module provides the functionality specified in [XEP-0092: Software Version]
 There are some modules that don't support dynamic domains for now.
 These must **not** be enabled when using host types in `modules` or [`host_config.modules`](./host_config.md#host_configmodules) sections:
 
-* [mod_event_pusher](../modules/mod_event_pusher.md)
 * [mod_global_distrib](../modules/mod_global_distrib.md)
-* [mod_jingle_sip](../modules/mod_jingle_sip.md)
-* [mod_pubsub](../modules/mod_pubsub.md)
-* [mod_push_service_mongoosepush](../modules/mod_push_service_mongoosepush.md)
+* [mod_pubsub_old](../modules/mod_pubsub_old.md)
 * [mod_shared_roster_ldap](../modules/mod_shared_roster_ldap.md)
 
 Please note, that [`s2s`](s2s.md) and the XMPP components (XEP-0114) mechanism, as configured in the [`listen.component` section](../listeners/listen-components.md), do not support dynamic domains as well.

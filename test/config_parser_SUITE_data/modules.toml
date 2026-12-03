@@ -6,6 +6,7 @@
   default_server_domain = "localhost"
 
 [internal_databases.mnesia]
+[internal_databases.cets]
 
 [modules.mod_adhoc]
   iqdisc.type = "one_queue"
@@ -16,21 +17,16 @@
   validity_period.access = {value = 13, unit = "minutes"}
   validity_period.refresh = {value = 13, unit = "days"}
 
-[modules.mod_bosh]
-  inactivity = 20
-  max_wait = "infinity"
-  server_acks = true
-  max_pause = 120
-
 [modules.mod_caps]
-  cache_size = 1000
-  cache_life_time = 86
+  backend = "cets"
+  iq_response_timeout = 10000
+  versions = ["v2"]
 
 [modules.mod_carboncopy]
   iqdisc.type = "no_queue"
 
 [modules.mod_csi]
-  buffer_max = 40
+  buffer.max_size = 40
 
 [modules.mod_disco]
   iqdisc.type = "one_queue"
@@ -59,8 +55,31 @@
   [modules.mod_event_pusher.push]
     backend = "mnesia"
     wpool.workers = 200
-    plugin_module = "mod_event_pusher_push_plugin_defaults"
     virtual_pubsub_hosts = ["host1", "host2"]
+
+    [[modules.mod_event_pusher.push.rules]]
+      conditions = [
+        { hint = "no_store" }
+      ]
+      action = "skip"
+
+    [[modules.mod_event_pusher.push.rules]]
+      conditions = [
+        { event = "msg", body = "non_empty", user_status = "offline" },
+        { event = "msg", body = "non_empty", user_status = "online", client_state = "inactive" },
+        { event = "unack_msg", body = "non_empty" },
+      ]
+      action = "push"
+      content = "message"
+
+    [[modules.mod_event_pusher.push.rules]]
+      conditions = [
+        { event = "msg", body = "absent", hint = "store", jingle = true, user_status = "offline" },
+        { event = "msg", body = "absent", hint = "store", jingle = true, user_status = "online", client_state = "inactive" },
+        { event = "unack_msg", body = "absent", hint = "store", jingle = true }
+      ]
+      action = "push"
+      content = "jingle"
 
   [[modules.mod_event_pusher.http.handlers]]
     pool_name = "http_pool"
@@ -96,8 +115,15 @@
     username = "username"
     password = "password"
   [[modules.mod_extdisco.service]]
+    type = "turns"
+    host = "192.168.0.1"
+    secret = "some secret"
+  [[modules.mod_extdisco.service]]
     type = "turn"
     host = "192.168.0.1"
+
+[modules.mod_external_filter]
+  pool_tag = "external_filter_http"
 
 [modules.mod_http_upload]
   host = "upload.@HOST@"
@@ -128,13 +154,6 @@
   bounce.resend_after_ms = 300
   bounce.max_retries = 3
   redis.pool = "global_distrib"
-
-[modules.mod_jingle_sip]
-  proxy_host = "proxy.com"
-  proxy_port = 9999
-  listen_port = 9998
-  local_host = "localhost"
-  sdp_origin = "127.0.0.1"
 
 [modules.mod_keystore]
   ram_key_size = 1000
@@ -189,17 +208,9 @@
     resource = "resource2"
     affiliation = "owner"
 
-[modules.mod_muc_log]
-  outdir = "www/muc"
-  access_log = "muc"
-  css_file = "path/to/css/file"
-  top_link.target = "/"
-  top_link.text = "Home"
-
 [modules.mod_muc_light]
   host = "muclight.example.com"
   equal_occupants = true
-  legacy_mode = true
   rooms_per_user = 10
   blocking = false
   all_can_configure = true
@@ -227,7 +238,7 @@
   timeout_action = "none"
   ping_req_timeout = 32
 
-[modules.mod_pubsub]
+[modules.mod_pubsub_old]
   access_createnode = "pubsub_createnode"
   ignore_pep_from_offline = false
   backend = "rdbms"
@@ -235,14 +246,23 @@
   max_items_node = 1000
   plugins = ["flat", "pep"]
 
-  [[modules.mod_pubsub.pep_mapping]]
+  [[modules.mod_pubsub_old.pep_mapping]]
     namespace = "urn:xmpp:microblog:0"
     node = "mb"
+
+[modules.mod_pubsub]
+  backend = "rdbms"
+  iqdisc.type = "no_queue"
+  max_items_per_node = 100
 
 [modules.mod_push_service_mongoosepush]
   pool_name = "mongoose_push_http"
   api_version = "v3"
-  max_http_connections = 100
+
+  [modules.mod_push_service_mongoosepush.async_sender]
+    flush_interval = 5000
+    batch_size = 100
+    pool_size = 32
 
 [modules.mod_register]
   welcome_message = {subject = "Subject", body = "Body"}

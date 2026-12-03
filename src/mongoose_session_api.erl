@@ -6,7 +6,6 @@
          count_sessions/0,
          count_sessions/1,
          list_user_sessions/1,
-         list_resources/1,
          list_user_resources/1,
          num_resources/1,
          get_user_resource/2,
@@ -78,16 +77,6 @@ count_sessions(Host) ->
     case check_domain(Host) of
         ok ->
             {ok, ejabberd_sm:get_vh_session_number(Host)};
-        Error ->
-            Error
-    end.
-
--spec list_resources(jid:server()) -> {ok, [jid:literal_jid()]} | {domain_not_found, binary()}.
-list_resources(Host) ->
-    case check_domain(Host) of
-        ok ->
-            Lst = ejabberd_sm:get_vh_session_list(Host),
-            {ok, [jid:to_binary(USR) || #session{usr = USR} <- Lst]};
         Error ->
             Error
     end.
@@ -201,7 +190,7 @@ set_presence(JID, Type, Show, Status, Priority) ->
             Error
     end.
 
--spec kick_sessions(jid:jid(), binary()) -> {ok, [kick_user_result()]} | {user_not_found, binary()}.
+-spec kick_sessions(jid:jid(), binary() | null) -> {ok, [kick_user_result()]} | {user_not_found, binary()}.
 kick_sessions(JID, Reason) ->
     case check_user(JID) of
         ok ->
@@ -255,7 +244,7 @@ prepare_reason(Reason) when is_binary(Reason) ->
 
 -spec get_status_list([session()], status()) -> [status_user_info()].
 get_status_list(Sessions0, StatusRequired) ->
-    Sessions = [ {catch mod_presence:get_presence(Pid), S, P}
+    Sessions = [ {try mod_presence:get_presence(Pid) catch _:_ -> undefined end, S, P}
                  || #session{sid = {_, Pid}, usr = {_, S, _}, priority = P} <- Sessions0],
 
     [{jid:make_noprep(User, Server, Resource), Priority, StatusText}

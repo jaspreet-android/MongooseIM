@@ -19,11 +19,7 @@ init_per_suite(Config) ->
     application:ensure_all_started(exometer_core),
     async_helper:start(Config, [{mongoose_instrument, start_link, []},
                                 {mongooseim_helper, start_link_loaded_hooks, []},
-                                {ejabberd_router, start_link, []}]).
-
-init_per_testcase(_, Config) ->
-    mongoose_router:start(),
-    Config.
+                                {mongoose_router, start, []}]).
 
 end_per_suite(Config) ->
     async_helper:stop_all(Config),
@@ -34,7 +30,7 @@ end_per_suite(Config) ->
 
 opts() ->
     #{hosts => [],
-      host_types => [],   
+      host_types => [],
       component_backend => mnesia,
       routing_modules => [xmpp_router_a, xmpp_router_b, xmpp_router_c],
       instrumentation => config_parser_helper:default_config([instrumentation])}.

@@ -73,11 +73,16 @@ init({Transport, Ref, LOpts}) ->
 -spec handle_event(gen_statem:event_type(), term(), state(), data()) -> fsm_res().
 handle_event(internal, {connect, {Transport, Ref, LOpts}}, connect, _) ->
     #{shaper := ShaperName, max_stanza_size := MaxStanzaSize} = LOpts,
-    {ok, Parser} = exml_stream:new_parser([{max_element_size, MaxStanzaSize}]),
-    Shaper = mongoose_shaper:new(ShaperName),
-    Socket = mongoose_xmpp_socket:accept(Transport, component, Ref, LOpts),
-    StateData = #component_data{socket = Socket, parser = Parser, shaper = Shaper, listener_opts = LOpts},
-    {next_state, wait_for_stream, StateData, state_timeout(LOpts)};
+    case mongoose_xmpp_socket:accept(Transport, component, Ref, LOpts) of
+        {error, Reason} ->
+            {stop, {shutdown, Reason}};
+        Socket ->
+            {ok, Parser} = exml_stream:new_parser([{max_element_size, MaxStanzaSize}]),
+            Shaper = mongoose_shaper:new(ShaperName),
+            StateData = #component_data{socket = Socket, parser = Parser,
+                                        shaper = Shaper, listener_opts = LOpts},
+            {next_state, wait_for_stream, StateData, state_timeout(LOpts)}
+    end;
 handle_event(internal, #xmlstreamstart{attrs = Attrs}, wait_for_stream, StateData) ->
     handle_stream_start(StateData, Attrs);
 handle_event(internal, #xmlel{name = <<"handshake">>} = El, wait_for_handshake, StateData) ->
@@ -90,12 +95,12 @@ handle_event(internal, #xmlstreamend{}, _, StateData) ->
 handle_event(internal, #xmlstreamstart{}, _, StateData) ->
     stream_start_error(StateData, mongoose_xmpp_errors:policy_violation());
 handle_event(cast, {exit, Reason}, _, StateData) when is_binary(Reason) ->
-    StreamConflict = mongoose_xmpp_errors:stream_conflict(?MYLANG, Reason),
+    StreamConflict = mongoose_xmpp_errors:stream_conflict(Reason),
     send_xml(StateData, StreamConflict),
     send_trailer(StateData),
     {stop, {shutdown, Reason}};
 handle_event(cast, {exit, system_shutdown}, _, StateData) ->
-    Error = mongoose_xmpp_errors:system_shutdown(?MYLANG, <<"System shutting down">>),
+    Error = mongoose_xmpp_errors:system_shutdown(<<"System shutting down">>),
     send_xml(StateData, Error),
     send_trailer(StateData),
     {stop, {shutdown, system_shutdown}};
@@ -123,7 +128,9 @@ handle_event(EventType, EventContent, State, StateData) ->
                    event_type => EventType, event_content => EventContent}),
     keep_state_and_data.
 
--spec terminate(term(), undefined | state(), data()) -> any().
+-spec terminate(term(), undefined | state(), undefined | data()) -> any().
+terminate(Reason, connect, undefined) ->
+    ?LOG_INFO(#{what => component_failed_to_initialize, reason => Reason});
 terminate(Reason, stream_established, StateData) ->
     unregister_routes(StateData),
     terminate(Reason, undefined, StateData);
@@ -217,7 +224,7 @@ handle_handshake(StateData, El) ->
         false ->
             mongoose_instrument:execute(component_auth_failed, #{},
                                         #{count => 1, lserver => LServer}),
-            Error = mongoose_xmpp_errors:stream_not_authorized(?MYLANG, <<"Invalid handshake">>),
+            Error = mongoose_xmpp_errors:stream_not_authorized(<<"Invalid handshake">>),
             stream_start_error(StateData, Error)
     end.
 
@@ -238,35 +245,25 @@ create_proof(StreamId, Password) ->
 %% 'from' attribute MUST match the hostname of the component. However, this is the only restriction
 %% on 'from' addresses, and the component MAY send stanzas from any user at its hostname.
 -spec handle_stream_established(data(), exml:element()) -> fsm_res().
-handle_stream_established(StateData, #xmlel{name = Name} = El) ->
-    #component_data{lserver = LServer, listener_opts = #{check_from := CheckFrom}} = StateData,
+handle_stream_established(#component_data{lserver = LServer} = StateData,
+                          #xmlel{name = Name} = El) ->
     NewEl = jlib:remove_attr(<<"xmlns">>, El),
     FromJid = jid:from_binary(exml_query:attr(El, <<"from">>, <<>>)),
-    IsValidFromJid =
-        case {CheckFrom, FromJid} of
-            %% The default is the standard behaviour in XEP-0114
-            {true, #jid{lserver = FromLServer}} ->
-                FromLServer =:= LServer;
-            %% If the admin does not want to check the from field when accept packets from any
-            %% address. In this case, the component can send packet of behalf of the server users.
-            _ ->
-                true
-        end,
-    ToJid = jid:from_binary(exml_query:attr(El, <<"to">>, <<>>)),
-    IsStanza = (<<"iq">> =:= Name)
-        orelse (<<"message">> =:= Name)
-        orelse (<<"presence">> =:= Name),
-    case IsStanza andalso IsValidFromJid andalso (error =/= ToJid) of
-        true ->
-            Acc = element_to_origin_accum(StateData, FromJid, ToJid, NewEl),
-            ejabberd_router:route(FromJid, ToJid, Acc, NewEl);
-        false ->
+    ToJidBin = exml_query:attr(El, <<"to">>, <<>>),
+    maybe
+        ok ?= check_routable_stanza(Name),
+        {ok, ToJid} ?= jid_from_binary(ToJidBin),
+        {ok, HostType} ?= valid_from_jid_to_host_type(StateData, FromJid, ToJid),
+        Acc = element_to_origin_accum(StateData, HostType, FromJid, ToJid, NewEl),
+        mongoose_router:route(Acc)
+    else
+        BadRequestReason ->
             ?LOG_INFO(#{what => comp_bad_request,
-                        text => <<"Not valid Name or error in FromJid or ToJid">>,
-                        stanza_name => Name, from_jid => FromJid, to_jid => ToJid}),
+                        text => <<"Bad request from component, sending error reply">>,
+                        reason => BadRequestReason, component => LServer,
+                        stanza_name => Name, from_jid => FromJid, to_jid => ToJidBin}),
             Err = jlib:make_error_reply(NewEl, mongoose_xmpp_errors:bad_request()),
-            send_xml(StateData, Err),
-            error
+            send_xml(StateData, Err)
     end,
     keep_state_and_data.
 
@@ -361,20 +358,88 @@ handle_route(StateData = #component_data{}, _, Acc) ->
             Packet2 = jlib:replace_from_to(From, To, Packet),
             send_xml(StateData, Packet2);
         deny ->
-            ejabberd_router:route_error_reply(To, From, Acc, mongoose_xmpp_errors:not_allowed())
+            {Acc1, Error} = jlib:make_error_reply(Acc, mongoose_xmpp_errors:not_allowed()),
+            mongoose_router:route(mongoose_acc:update(To, From, Error, Acc1))
     end,
     keep_state_and_data.
 
--spec element_to_origin_accum(data(), jid:jid(), jid:jid(), exml:element()) -> mongoose_acc:t().
-element_to_origin_accum(StateData, FromJid, ToJid, El) ->
-    Params = #{host_type => undefined,
+-spec element_to_origin_accum(data(), mongooseim:host_type(), jid:jid(), jid:jid(),
+                              exml:element()) -> mongoose_acc:t().
+element_to_origin_accum(StateData, HostType, FromJid, ToJid, El) ->
+    Params = #{host_type => HostType,
                lserver => StateData#component_data.lserver,
                location => ?LOCATION,
                element => El,
                from_jid => FromJid,
-               to_jid => ToJid},
+               to_jid => ToJid,
+               origin => xmpp_component},
     Acc = mongoose_acc:new(Params),
-    mongoose_acc:set_permanent(component, [{module, ?MODULE}, {origin_jid, 'TODO'}], Acc).
+    mongoose_acc:set_permanent(component, [{module, ?MODULE}, {origin_jid, FromJid}], Acc).
+
+-spec check_routable_stanza(binary()) -> ok | unexpected_stanza_name.
+check_routable_stanza(<<"iq">>) -> ok;
+check_routable_stanza(<<"message">>) -> ok;
+check_routable_stanza(<<"presence">>) -> ok;
+check_routable_stanza(_) -> unexpected_stanza_name.
+
+-spec jid_from_binary(binary()) -> {ok, jid:jid()} | invalid_jid.
+jid_from_binary(Bin) ->
+    case jid:from_binary(Bin) of
+        error -> invalid_jid;
+        #jid{} = Jid -> {ok, Jid}
+    end.
+
+-spec valid_from_jid_to_host_type(data(), jid:jid() | error, jid:jid()) ->
+    {ok, mongooseim:host_type()} | invalid_from_jid.
+valid_from_jid_to_host_type(#component_data{listener_opts = #{check_from := false}} = SD,
+                            #jid{lserver = FromLServer}, ToJid) ->
+    %% When check_from is disabled, accept any sender JID and try every host-type
+    %% resolution strategy available for the current #component_data{} and #jid{} values.
+    Steps = [fun() -> host_type_from_subdomain_parent(SD, FromLServer) end,
+             fun() -> mongoose_domain_api:get_host_type(FromLServer) end,
+             fun() -> mongoose_domain_api:get_host_type(ToJid#jid.lserver) end,
+             fun() -> {ok, hd(?ALL_HOST_TYPES)} end],
+    first_ok(Steps);
+valid_from_jid_to_host_type(#component_data{is_subdomain = true} = SD,
+                            #jid{lserver = FromLServer}, _ToJid) ->
+    %% For subdomain components, accept the sender only when the #jid.lserver value
+    %% starts with the prefix configured in #component_data.lserver, then resolve the
+    %% host type from the parent domain part of that subdomain.
+    case host_type_from_subdomain_parent(SD, FromLServer) of
+        {ok, _} = Ok -> Ok;
+        {error, _} -> invalid_from_jid
+    end;
+valid_from_jid_to_host_type(#component_data{lserver = LServer}, #jid{lserver = LServer}, ToJid) ->
+    %% For regular components, accept the sender only when #jid.lserver matches
+    %% #component_data.lserver exactly. Resolve the host type from the recipient JID,
+    %% then fall back to any configured host type. We intentionally do not resolve by
+    %% sender domain here, because a non-subdomain component hostname may be outside
+    %% the set of registered MIM domains.
+    Steps = [fun() -> mongoose_domain_api:get_host_type(ToJid#jid.lserver) end,
+             fun() -> {ok, hd(?ALL_HOST_TYPES)} end],
+    first_ok(Steps);
+valid_from_jid_to_host_type(_, _, _) ->
+    invalid_from_jid.
+
+%% Assumes that at least one of the predicates will succeed
+-spec first_ok([fun(() -> {ok, term()} | {error, term()})]) -> {ok, term()}.
+first_ok([F | Rest]) ->
+    case F() of
+        {ok, _} = Ok -> Ok;
+        _ -> first_ok(Rest)
+    end.
+
+-spec host_type_from_subdomain_parent(data(), jid:lserver()) ->
+    {ok, mongooseim:host_type()} | {error, not_found}.
+host_type_from_subdomain_parent(#component_data{lserver = Prefix, is_subdomain = true},
+                                FromLServer) ->
+    FullPrefix = <<Prefix/binary, ".">>,
+    case string:prefix(FromLServer, FullPrefix) of
+        nomatch -> {error, not_found};
+        Parent -> mongoose_domain_api:get_host_type(Parent)
+    end;
+host_type_from_subdomain_parent(_, _) ->
+    {error, not_found}.
 
 -spec stream_start_error(data(), exml:element()) -> fsm_res().
 stream_start_error(StateData, Error) ->

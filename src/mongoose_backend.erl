@@ -14,6 +14,8 @@
 -export([get_backend_module/2]).
 -ignore_xref([get_backend_module/2]).
 
+-export_type([function_name/0, main_module/0, backend_module/0, host_type_or_global/0]).
+
 -type function_name() :: atom().
 -type main_module() :: module().
 -type backend_module() :: module().
@@ -37,6 +39,7 @@ init(HostType, MainModule, TrackedFuns, Opts) ->
     end.
 
 backend_module(Module, Backend) ->
+    % safe-ignore list_to_atom/1
     list_to_atom(atom_to_list(Module) ++ "_" ++ atom_to_list(Backend)).
 
 backend_key(HostType, MainModule) ->

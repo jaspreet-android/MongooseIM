@@ -1,4 +1,6 @@
-.PHONY: rel
+.PHONY: rel docs docs-serve
+
+# GNU Make is required. Use gmake on BSD systems.
 
 RUN=./tools/silent_exec.sh "$@.log"
 XEP_TOOL = tools/xep_tool
@@ -56,7 +58,7 @@ $(DEVNODES): certs configure.out rel/vars-toml.config
 maybe_clean_certs:
 	if [ "$$SKIP_CERT_BUILD" != 1 ]; then \
 		if ! openssl x509 -checkend 36000 -noout -in tools/ssl/ca/cacert.pem ; then \
-			cd tools/ssl && make clean_certs; \
+			$(MAKE) -C tools/ssl clean_certs; \
 		fi \
 	fi
 
@@ -64,7 +66,7 @@ certs: maybe_clean_certs
 	if [ "$$SKIP_CERT_BUILD" = 1 ]; then \
 		echo "Skip cert build"; \
 	else \
-		cd tools/ssl && make; \
+		$(MAKE) -C tools/ssl; \
 	fi
 
 xeplist:
@@ -77,3 +79,17 @@ install: configure.out rel
 
 elvis:
 	$(REBAR) as lint lint
+
+docs: xeplist
+	##################################################################################################
+	## if build-docs.sh fails, mim_docs container remains running, so we can exec into it and debug ##
+	##################################################################################################
+	docker run --rm -d -v "$(PWD):/mim" -w /mim --name mim_docs cimg/python:3.11.5-node sleep infinity
+	docker exec mim_docs tools/install-docs-tools.sh &>/dev/null
+	docker exec mim_docs tools/build-docs.sh  &>/dev/null
+	docker stop mim_docs
+
+## Serve the docs locally with live reload, without going through Docker.
+## Requires `pip3 install zensical`.
+docs-serve: xeplist
+	zensical serve

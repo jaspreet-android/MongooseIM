@@ -47,8 +47,6 @@
          remove_user/3,
          remove_domain/3,
          add_rooms_to_roster/3,
-         process_iq_get/3,
-         process_iq_set/3,
          is_muc_room_owner/3,
          can_access_room/3,
          acc_room_affiliations/3,
@@ -62,8 +60,6 @@
 -export([apply_rsm/3]).
 
 -export([config_metrics/1]).
-%% for mod_muc_light_codec_legacy
--export([subdomain_pattern/1]).
 
 -export([get_room_affs_from_acc/2, set_room_affs_from_acc/3]).
 
@@ -111,7 +107,7 @@ config_schema_for_host_type(HostType) ->
     gen_mod:get_module_opt(HostType, ?MODULE, config_schema).
 
 force_clear_from_ct(HostType) ->
-    catch mod_muc_light_cache:force_clear(HostType),
+    try mod_muc_light_cache:force_clear(HostType) catch _:_ -> ok end,
     mod_muc_light_db_backend:force_clear(HostType).
 
 %%====================================================================
@@ -172,9 +168,7 @@ delete_room({_, RoomS} = RoomUS) ->
 
 -spec start(host_type(), gen_mod:module_opts()) -> ok.
 start(HostType, Opts) ->
-    Codec = host_type_to_codec(HostType),
     mod_muc_light_db_backend:start(HostType, Opts),
-    mod_muc_light_codec_backend:start(HostType, #{backend => Codec}),
     %% Handler
     SubdomainPattern = subdomain_pattern(HostType),
     PacketHandler = mongoose_packet_handler:new(?MODULE),
@@ -185,7 +179,6 @@ start(HostType, Opts) ->
 stop(HostType) ->
     SubdomainPattern = subdomain_pattern(HostType),
     mongoose_domain_api:unregister_subdomain(HostType, SubdomainPattern),
-    mod_muc_light_codec_backend:stop(HostType),
     mod_muc_light_db_backend:stop(HostType),
     ok.
 
@@ -202,14 +195,6 @@ subdomain_pattern(HostType) ->
 server_host_to_muc_host(HostType, ServerHost) ->
     mongoose_subdomain_utils:get_fqdn(subdomain_pattern(HostType), ServerHost).
 
-host_type_to_codec(HostType) ->
-    case gen_mod:get_module_opt(HostType, ?MODULE, legacy_mode) of
-        true ->
-            legacy;
-        false ->
-            modern
-    end.
-
 %% Config callbacks
 -spec config_spec() -> mongoose_config_spec:config_section().
 config_spec() ->
@@ -221,7 +206,6 @@ config_spec() ->
                                        validate = subdomain_template,
                                        process = fun mongoose_subdomain_utils:make_subdomain_pattern/1},
                  <<"equal_occupants">> => #option{type = boolean},
-                 <<"legacy_mode">> => #option{type = boolean},
                  <<"rooms_per_user">> => #option{type = int_or_infinity,
                                                  validate = positive},
                  <<"blocking">> => #option{type = boolean},
@@ -233,13 +217,13 @@ config_spec() ->
                                                  validate = positive},
                  <<"rooms_in_rosters">> => #option{type = boolean},
                  <<"allow_multiple_owners">> => #option{type = boolean},
+                 <<"promote_on_last_owner_leave">> => #option{type = boolean},
                  <<"config_schema">> => #list{items = config_schema_spec(),
                                               process = fun ?MODULE:process_config_schema/1}
                 },
        defaults = #{<<"backend">> => mnesia,
                     <<"host">> => default_host(),
                     <<"equal_occupants">> => ?DEFAULT_EQUAL_OCCUPANTS,
-                    <<"legacy_mode">> => ?DEFAULT_LEGACY_MODE,
                     <<"rooms_per_user">> => ?DEFAULT_ROOMS_PER_USER,
                     <<"blocking">> => ?DEFAULT_BLOCKING,
                     <<"all_can_configure">> => ?DEFAULT_ALL_CAN_CONFIGURE,
@@ -248,6 +232,7 @@ config_spec() ->
                     <<"rooms_per_page">> => ?DEFAULT_ROOMS_PER_PAGE,
                     <<"rooms_in_rosters">> => ?DEFAULT_ROOMS_IN_ROSTERS,
                     <<"allow_multiple_owners">> => ?DEFAULT_ALLOW_MULTIPLE_OWNERS,
+                    <<"promote_on_last_owner_leave">> => ?DEFAULT_PROMOTE_ON_LAST_OWNER_LEAVE,
                     <<"config_schema">> => default_schema()}
       }.
 
@@ -258,6 +243,10 @@ config_schema_spec() ->
                  <<"string_value">> => #option{type = binary},
                  <<"integer_value">> => #option{type = integer},
                  <<"float_value">> => #option{type = float},
+                 <<"boolean_value">> => #option{type = boolean},
+                 <<"enum_value">> => #option{type = binary},
+                 <<"enum_values">> => #list{items = #option{type = binary},
+                                            validate = non_empty},
                  <<"internal_key">> => #option{type = atom,
                                                validate = non_empty}
                 },
@@ -269,21 +258,47 @@ process_config_schema(Items) ->
     lists:ukeysort(1, lists:map(fun process_config_schema_item/1, Items)).
 
 process_config_schema_item(#{field := FieldName} = FieldSpec) ->
+    % safe-ignore binary_to_atom/1
     InternalKey = maps:get(internal_key, FieldSpec, binary_to_atom(FieldName)),
     FieldTypes = schema_field_types(),
     case [K || K <- maps:keys(FieldTypes), maps:is_key(K, FieldSpec)] of
         [Key] ->
-            {FieldName, maps:get(Key, FieldSpec), InternalKey, maps:get(Key, FieldTypes)};
+            Value = maps:get(Key, FieldSpec),
+            FieldType = schema_field_type(maps:get(Key, FieldTypes), Value, FieldSpec),
+            validate_reserved_field(InternalKey, FieldType),
+            {FieldName, Value, InternalKey, FieldType};
         _ ->
             error(#{what => invalid_schema_field_specification, field_spec => FieldSpec})
     end.
 
 schema_field_types() ->
-    #{string_value => binary, integer_value => integer, float_value => float}.
+    #{string_value => binary, integer_value => integer, float_value => float,
+      boolean_value => boolean, enum_value => enum}.
+
+schema_field_type(enum, Value, #{enum_values := Values} = FieldSpec) ->
+    case lists:member(Value, Values) of
+        true -> {enum, Values};
+        false -> error(#{what => invalid_schema_field_specification, field_spec => FieldSpec})
+    end;
+schema_field_type(enum, _Value, FieldSpec) ->
+    error(#{what => invalid_schema_field_specification, field_spec => FieldSpec});
+schema_field_type(FieldType, _Value, _FieldSpec) ->
+    FieldType.
+
+validate_reserved_field(Field, Type) ->
+    case maps:get(Field, reserved_fields(), Type) of
+        Type ->
+            ok;
+        Expected ->
+            error(#{what => invalid_reserved_field_type,
+                    field => Field, type => Type, expected => Expected})
+    end.
+
+reserved_fields() ->
+    #{roomname => binary, all_can_configure => boolean, all_can_invite => boolean}.
 
 -spec hooks(mongooseim:host_type()) -> gen_hook:hook_list().
 hooks(HostType) ->
-    Codec = host_type_to_codec(HostType),
     Roster = gen_mod:get_module_opt(HostType, ?MODULE, rooms_in_rosters),
     [{is_muc_room_owner, HostType, fun ?MODULE:is_muc_room_owner/3, #{}, 50},
      {can_access_room, HostType, fun ?MODULE:can_access_room/3, #{}, 50},
@@ -295,13 +310,6 @@ hooks(HostType) ->
      {remove_user, HostType, fun ?MODULE:remove_user/3, #{}, 50},
      {remove_domain, HostType, fun ?MODULE:remove_domain/3, #{}, 50},
      {disco_local_items, HostType, fun ?MODULE:disco_local_items/3, #{}, 50}] ++
-    case Codec of
-        legacy ->
-            [{privacy_iq_get, HostType, fun ?MODULE:process_iq_get/3, #{}, 1},
-             {privacy_iq_set, HostType, fun ?MODULE:process_iq_set/3, #{}, 1}];
-        _ ->
-            []
-    end ++
     case Roster of
         false -> [];
         true -> [{roster_get, HostType, fun ?MODULE:add_rooms_to_roster/3, #{}, 50}]
@@ -315,7 +323,7 @@ hooks(HostType) ->
                      El :: exml:element(), Extra :: gen_hook:extra()) -> mongoose_acc:t().
 process_packet(Acc, From, To, El, _Extra) ->
     HostType = mod_muc_light_utils:acc_to_host_type(Acc),
-    DecodedPacket = mod_muc_light_codec_backend:decode(From, To, El, Acc),
+    DecodedPacket = mod_muc_light_codec:decode(From, To, El, Acc),
     process_decoded_packet(HostType, From, To, Acc, El, DecodedPacket).
 
 -spec process_decoded_packet(
@@ -323,7 +331,7 @@ process_packet(Acc, From, To, El, _Extra) ->
                      From :: jid:jid(), To :: jid:jid(),
                      Acc :: mongoose_acc:t(),
                      OrigPacket :: exml:element(),
-                     DecodedPacket :: mod_muc_light_codec_backend:decode_result()) ->
+                     DecodedPacket :: mod_muc_light_codec:decode_result()) ->
     mongoose_acc:t().
 process_decoded_packet(HostType, From, To, Acc, El,
                        {ok, {set, #create{} = Create}}) ->
@@ -373,7 +381,7 @@ process_decoded_packet(_HostType, From, To, Acc, El, InvalidReq) ->
     make_err(From, To, El, Acc, {error, bad_request}).
 
 make_err(From, To, El, Acc, Reason) ->
-    mod_muc_light_codec_backend:encode_error(Reason, From, To, El, Acc).
+    mod_muc_light_codec:encode_error(Reason, From, To, El, Acc).
 
 %%====================================================================
 %% Hook handlers
@@ -398,18 +406,11 @@ disco_local_items(Acc = #{host_type := HostType,
                           node := <<>>},
                   _Params,
                   _Extra) ->
-    XMLNS = case legacy_mode(HostType) of
-                true -> ?NS_MUC;
-                false -> ?NS_MUC_LIGHT
-            end,
     MUCHost = server_host_to_muc_host(HostType, ServerHost),
-    Items = [#{jid => MUCHost, node => XMLNS}],
+    Items = [#{jid => MUCHost, node => ?NS_MUC_LIGHT}],
     {ok, mongoose_disco:add_items(Items, Acc)};
 disco_local_items(Acc, _Params, _Extra) ->
     {ok, Acc}.
-
-legacy_mode(HostType) ->
-    gen_mod:get_module_opt(HostType, ?MODULE, legacy_mode).
 
 -spec remove_user(Acc, Params, Extra) -> {ok, Acc} when
     Acc :: mongoose_acc:t(),
@@ -461,61 +462,6 @@ make_roster_item({{RoomU, RoomS}, RoomName, RoomVersion}) ->
             subscription = to,
             groups = [?NS_MUC_LIGHT],
             xs = [VerEl] }.
-
--spec process_iq_get(Acc, Params, Extra) -> {ok | stop, Acc} when
-    Acc :: mongoose_acc:t(),
-    Params :: map(),
-    Extra :: gen_hook:extra().
-process_iq_get(Acc, #{from := #jid{lserver = FromS} = From, to := To, iq := IQ}, #{host_type := HostType}) ->
-    MUCHost = server_host_to_muc_host(HostType, FromS),
-    case {mod_muc_light_codec_backend:decode(From, To, IQ, Acc),
-          gen_mod:get_module_opt(HostType, ?MODULE, blocking)} of
-        {{ok, {get, #blocking{} = Blocking}}, true} ->
-            Items = mod_muc_light_db_backend:get_blocking(HostType, jid:to_lus(From), MUCHost),
-            mod_muc_light_codec_backend:encode(
-              {get, Blocking#blocking{ items = Items }}, From, To,
-              fun(_, _, Packet) -> put(encode_res, Packet) end,
-              Acc),
-            #xmlel{ children = ResponseChildren } = erase(encode_res),
-            Result = {result, ResponseChildren},
-            {stop, mongoose_acc:set(hook, result, Result, Acc)};
-        {{ok, {get, #blocking{}}}, false} ->
-            Result = {error, mongoose_xmpp_errors:bad_request()},
-            {stop, mongoose_acc:set(hook, result, Result, Acc)};
-        _ ->
-            Result = {error, mongoose_xmpp_errors:bad_request()},
-            {ok, mongoose_acc:set(hook, result, Result, Acc)}
-    end.
-
-%% Blocking is done using your local domain
--spec process_iq_set(Acc, Params, Extra) -> {ok | stop, Acc} when
-    Acc :: mongoose_acc:t(),
-    Params :: map(),
-    Extra :: gen_hook:extra().
-process_iq_set(Acc, #{from := #jid{ lserver = FromS } = From, to := To, iq := IQ}, _Extra) ->
-    HostType = mod_muc_light_utils:acc_to_host_type(Acc),
-    MUCHost = server_host_to_muc_host(HostType, FromS),
-    case {mod_muc_light_codec_backend:decode(From, To, IQ, Acc),
-          gen_mod:get_module_opt(HostType, ?MODULE, blocking)} of
-        {{ok, {set, #blocking{ items = Items }} = Blocking}, true} ->
-            RouteFun = fun(_, _, Packet) -> put(encode_res, Packet) end,
-            ConditionFun = fun({_, _, {WhoU, WhoS}}) -> WhoU =:= <<>> orelse WhoS =:= <<>> end,
-            case lists:any(ConditionFun, Items) of
-                true ->
-                    {stop, mongoose_acc:set(hook, result,
-                                            {error, mongoose_xmpp_errors:bad_request()}, Acc)};
-                false ->
-                    ok = mod_muc_light_db_backend:set_blocking(HostType, jid:to_lus(From), MUCHost, Items),
-                    mod_muc_light_codec_backend:encode(Blocking, From, To, RouteFun, Acc),
-                    #xmlel{ children = ResponseChildren } = erase(encode_res),
-                    {stop, mongoose_acc:set(hook, result, {result, ResponseChildren}, Acc)}
-            end;
-        {{ok, {set, #blocking{}}}, false} ->
-            {stop, mongoose_acc:set(hook, result,
-                                    {error, mongoose_xmpp_errors:bad_request()}, Acc)};
-        _ ->
-            {ok, mongoose_acc:set(hook, result, {error, mongoose_xmpp_errors:bad_request()}, Acc)}
-    end.
 
 -spec is_muc_room_owner(Acc, Params, Extra) -> {ok, Acc} when
     Acc :: boolean(),
@@ -643,22 +589,20 @@ get_affiliation(Acc, Room, User) ->
 create_room(Acc, From, To, Create0, OrigPacket) ->
     case try_to_create_room(From, To, Create0) of
         {ok, FinalRoomJid, Details} ->
-            mod_muc_light_codec_backend:encode({set, Details, To#jid.luser == <<>>}, From,
-                                               FinalRoomJid, make_handler_fun(Acc), Acc);
+            mod_muc_light_codec:encode({set, Details, To#jid.luser == <<>>}, From,
+                                       FinalRoomJid, make_handler_fun(Acc), Acc);
         {error, exists} ->
-            mod_muc_light_codec_backend:encode_error({error, {conflict, <<"Room already exists">>}},
-                                                     From, To, OrigPacket,
-                                                     Acc);
+            mod_muc_light_codec:encode_error({error, {conflict, <<"Room already exists">>}},
+                                             From, To, OrigPacket, Acc);
         {error, bad_request} ->
-            mod_muc_light_codec_backend:encode_error({error, bad_request}, From, To, OrigPacket,
-                                                     Acc);
+            mod_muc_light_codec:encode_error({error, bad_request}, From, To, OrigPacket, Acc);
         {error, {_, _} = Error} ->
             ErrorText = io_lib:format("~s:~p", tuple_to_list(Error)),
-            mod_muc_light_codec_backend:encode_error(
+            mod_muc_light_codec:encode_error(
               {error, bad_request, ErrorText}, From, To, OrigPacket, Acc);
         {error, Error} ->
             ErrorText = io_lib:format("~p", [Error]),
-            mod_muc_light_codec_backend:encode_error(
+            mod_muc_light_codec:encode_error(
               {error, bad_request, ErrorText}, From, To, OrigPacket, Acc)
     end.
 
@@ -697,8 +641,8 @@ creator_aff(false) -> owner.
                             Acc :: mongoose_acc:t()) ->
     mongoose_acc:t().
 handle_disco_info_get(From, To, DiscoInfo, Acc) ->
-    mod_muc_light_codec_backend:encode({get, DiscoInfo}, From, To,
-                                       make_handler_fun(Acc), Acc).
+    mod_muc_light_codec:encode({get, DiscoInfo}, From, To,
+                               make_handler_fun(Acc), Acc).
 
 -spec handle_disco_items_get(HostType :: host_type(),
                              Acc :: mongoose_acc:t(),
@@ -707,12 +651,14 @@ handle_disco_info_get(From, To, DiscoInfo, Acc) ->
                              OrigPacket :: exml:element()) ->
     mongoose_acc:t().
 handle_disco_items_get(HostType, Acc, From, To, DiscoItems0, OrigPacket) ->
-    case catch mod_muc_light_db_backend:get_user_rooms(HostType, jid:to_lus(From), To#jid.lserver) of
+    UserRooms = try mod_muc_light_db_backend:get_user_rooms(HostType, jid:to_lus(From), To#jid.lserver)
+                catch Class:Reason -> {error, {Class, Reason}} end,
+    case UserRooms of
         {error, Error} ->
             ?LOG_ERROR(#{what => muc_get_user_rooms_failed,
                          text => <<"Couldn't get room list for user">>,
                          from_jid => From, reason => Error}),
-            mod_muc_light_codec_backend:encode_error(
+            mod_muc_light_codec:encode_error(
               {error, internal_server_error}, From, To, OrigPacket, Acc);
         Rooms ->
             RoomsInfo = get_rooms_info(HostType, lists:sort(Rooms)),
@@ -722,12 +668,10 @@ handle_disco_items_get(HostType, Acc, From, To, DiscoItems0, OrigPacket) ->
                            page_service_limit(DiscoItems0#disco_items.rsm, RoomsPerPage)) of
                 {ok, RoomsInfoSlice, RSMOut} ->
                     DiscoItems = DiscoItems0#disco_items{ rooms = RoomsInfoSlice, rsm = RSMOut },
-                    mod_muc_light_codec_backend:encode({get, DiscoItems},
-                                                       From, To,
-                                                       RouteFun, Acc);
+                    mod_muc_light_codec:encode({get, DiscoItems}, From, To, RouteFun, Acc);
                 {error, item_not_found} ->
-                    mod_muc_light_codec_backend:encode_error({error, item_not_found},
-                                                             From, To, OrigPacket, Acc)
+                    mod_muc_light_codec:encode_error({error, item_not_found},
+                                                     From, To, OrigPacket, Acc)
             end
     end.
 
@@ -814,8 +758,8 @@ find_room_pos(_, [], _) -> {error, item_not_found}.
 handle_blocking(Acc, From, To, {get, #blocking{} = Blocking}) ->
     HostType = mongoose_acc:host_type(Acc),
     BlockingItems = mod_muc_light_db_backend:get_blocking(HostType, jid:to_lus(From), To#jid.lserver),
-    mod_muc_light_codec_backend:encode({get, Blocking#blocking{ items = BlockingItems }},
-                                       From, To, make_handler_fun(Acc), Acc);
+    mod_muc_light_codec:encode({get, Blocking#blocking{ items = BlockingItems }},
+                               From, To, make_handler_fun(Acc), Acc);
 handle_blocking(Acc, From, To, {set, #blocking{ items = Items }} = BlockingReq) ->
     case lists:any(fun({_, _, {WhoU, WhoS}}) -> WhoU =:= <<>> orelse WhoS =:= <<>> end, Items) of
         true ->
@@ -823,8 +767,7 @@ handle_blocking(Acc, From, To, {set, #blocking{ items = Items }} = BlockingReq) 
         false ->
             HostType = mongoose_acc:host_type(Acc),
             ok = mod_muc_light_db_backend:set_blocking(HostType, jid:to_lus(From), To#jid.lserver, Items),
-            mod_muc_light_codec_backend:encode(
-              BlockingReq, From, To, make_handler_fun(Acc), Acc),
+            mod_muc_light_codec:encode(BlockingReq, From, To, make_handler_fun(Acc), Acc),
             ok
     end.
 
@@ -852,7 +795,7 @@ bcast_removed_user(Acc, UserJID,
                      },
     Cmd = {set, Affiliations, OldAffUsers, NewAffUsers},
     RoomJid = jid:make_noprep(RoomU, RoomS, <<>>),
-    mod_muc_light_codec_backend:encode(Cmd, UserJID, RoomJid, make_handler_fun(Acc), Acc),
+    mod_muc_light_codec:encode(Cmd, UserJID, RoomJid, make_handler_fun(Acc), Acc),
     bcast_removed_user(Acc, UserJID, RAffected, Version, ID);
 bcast_removed_user(Acc, UserJID, [{{RoomU, RoomS} = _RoomUS, Error} | RAffected], Version, ID) ->
     ?LOG_ERROR(#{what => muc_remove_user_failed,
@@ -867,10 +810,13 @@ maybe_forget_rooms(_Acc, [], _) ->
     ok;
 maybe_forget_rooms(Acc, [{RoomUS, {ok, _, NewAffUsers, _, _}} | RAffectedRooms], Version) ->
     mod_muc_light_room:maybe_forget(Acc, RoomUS, NewAffUsers, Version),
+    maybe_forget_rooms(Acc, RAffectedRooms, Version);
+maybe_forget_rooms(Acc, [{_RoomUS, _Error} | RAffectedRooms], Version) ->
+    %% Already logged by bcast_removed_user/5
     maybe_forget_rooms(Acc, RAffectedRooms, Version).
 
 make_handler_fun(Acc) ->
-    fun(From, To, Packet) -> ejabberd_router:route(From, To, Acc, Packet) end.
+    fun(From, To, Packet) -> mongoose_router:route(mongoose_acc:update(From, To, Packet, Acc)) end.
 
 -spec config_metrics(mongooseim:host_type()) -> [{gen_mod:opt_key(), gen_mod:opt_value()}].
 config_metrics(HostType) ->

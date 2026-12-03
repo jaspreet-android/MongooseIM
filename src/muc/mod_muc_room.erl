@@ -41,6 +41,7 @@
          get_room_config/1,
          change_room_config/2,
          delete_room/2,
+         remove_user/3,
          is_room_owner/2,
          can_access_room/2,
          can_access_identity/2]).
@@ -72,6 +73,7 @@
                          type,
                          from,
                          packet,
+                         stable_stanza_id,
                          lang
                         }).
 -type routed_message() :: #routed_message{}.
@@ -263,6 +265,15 @@ delete_room(RoomJID, ReasonIn) ->
             {error, Reason}
     end.
 
+-spec remove_user(jid:jid(), jid:luser(), jid:lserver()) -> ok | {error, not_found}.
+remove_user(RoomJID, UserU, UserS) ->
+    case mod_muc:room_jid_to_pid(RoomJID) of
+        {ok, Pid} ->
+            gen_fsm_compat:send_all_state_event(Pid, {remove_user, UserU, UserS});
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
 %% @doc Return true if UserJID can read room messages
 -spec can_access_room(RoomJID :: jid:jid(), UserJID :: jid:jid()) ->
             {ok, boolean()} | {error, not_found}.
@@ -319,7 +330,6 @@ init_new(#{init_type := start_new, host_type := HostType, muc_host := Host,
     State2 = set_affiliation(Creator, owner, State1),
     ?LOG_INFO(ls(#{what => muc_room_started,
                    creator_jid => jid:to_binary(Creator)}, State)),
-    add_to_log(room_existence, created, State2),
     State3 = case proplists:get_value(subject, DefRoomOpts, none) of
         none ->
             State2;
@@ -329,7 +339,6 @@ init_new(#{init_type := start_new, host_type := HostType, muc_host := Host,
     case proplists:get_value(instant, DefRoomOpts, false) of
         true ->
             %% Instant room -- groupchat 1.0 request
-            add_to_log(room_existence, started, State3),
             save_persistent_room_state(State3),
             {ok, normal_state, State3, State3#state.hibernate_timeout};
         false ->
@@ -357,7 +366,6 @@ init_restored(#{init_type := start_restored,
                                   http_auth_pool = HttpAuthPool,
                                   hibernate_timeout = read_hibernate_timeout(HostType)
                                  }),
-    add_to_log(room_existence, started, State),
     mongoose_instrument:execute(mod_muc_process_recreations, #{host_type => HostType},
                                 #{count => 1, jid => RoomJid}),
     {ok, normal_state, State, State#state.hibernate_timeout}.
@@ -370,18 +378,19 @@ init_restored(#{init_type := start_restored,
 locked_error({route, From, ToNick, Acc, Packet}, NextState, StateData) ->
     ?LOG_INFO(ls(#{what => muc_route_to_locked_room, acc => Acc}, StateData)),
     ErrText = <<"This room is locked">>,
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
-    {Acc1, Err} = jlib:make_error_reply(Acc, Packet, mongoose_xmpp_errors:item_not_found(Lang, ErrText)),
-    ejabberd_router:route(jid:replace_resource(StateData#state.jid,
-                                               ToNick),
-                          From, Acc1, Err),
+    {Acc1, Err} = jlib:make_error_reply(Acc, Packet, mongoose_xmpp_errors:item_not_found(ErrText)),
+    mongoose_router:route(
+        mongoose_acc:update(jid:replace_resource(StateData#state.jid, ToNick),
+                            From,
+                            Err,
+                            Acc1)),
     {next_state, NextState, StateData}.
 
 %% @doc  Receive the room-creating Stanza. Will crash if any other stanza is
 %% received in this state.
 -spec initial_state({'route', From :: jid:jid(), To :: mod_muc:nick(),
                     Acc :: mongoose_acc:t(), Presence :: exml:element()}, state()) -> fsm_return().
-initial_state({route, From, ToNick, _Acc, % TOODOO
+initial_state({route, From, ToNick, _Acc,
               #xmlel{name = <<"presence">>} = Presence}, StateData) ->
     %% this should never happen so crash if it does
     <<>> = exml_query:attr(Presence, <<"type">>, <<>>),
@@ -390,7 +399,6 @@ initial_state({route, From, ToNick, _Acc, % TOODOO
     case lists:member(?NS_MUC, XNamespaces) of
         true ->
             %% FIXME
-            add_to_log(room_existence, started, StateData),
             process_presence(From, ToNick, Presence, StateData, locked_state);
             %% The fragment of normal_state with Activity that used to do this - how does that work?
             %% Seems to work without it
@@ -411,21 +419,21 @@ is_query_allowed(#xmlel{children = Els}) ->
     end.
 
 -spec locked_state_process_owner_iq(jid:jid(), exml:element(),
-        ejabberd:lang(), 'error' | 'get' | 'invalid' | 'result', _)
+        'error' | 'get' | 'invalid' | 'result', _)
             -> {{'error', exml:element()}, statename()}
                | {{result, [exml:child()], state() | stop}, statename()}.
-locked_state_process_owner_iq(From, Query, Lang, set, StateData) ->
+locked_state_process_owner_iq(From, Query, set, StateData) ->
     Result = case is_query_allowed(Query) of
                  true ->
-                     process_iq_owner(From, set, Lang, Query, StateData, locked_state);
+                     process_iq_owner(From, set, Query, StateData, locked_state);
                  false ->
-                     {error, mongoose_xmpp_errors:item_not_found(Lang, <<"Query not allowed">>)}
+                     {error, mongoose_xmpp_errors:item_not_found(<<"Query not allowed">>)}
              end,
     {Result, normal_state};
-locked_state_process_owner_iq(From, Query, Lang, get, StateData) ->
-    {process_iq_owner(From, get, Lang, Query, StateData, locked_state), locked_state};
-locked_state_process_owner_iq(_From, _Query, Lang, _Type, _StateData) ->
-    {{error, mongoose_xmpp_errors:item_not_found(Lang, <<"Wrong type">>)}, locked_state}.
+locked_state_process_owner_iq(From, Query, get, StateData) ->
+    {process_iq_owner(From, get, Query, StateData, locked_state), locked_state};
+locked_state_process_owner_iq(_From, _Query, _Type, _StateData) ->
+    {{error, mongoose_xmpp_errors:item_not_found(<<"Wrong type">>)}, locked_state}.
 
 
 %% @doc Destroy room / confirm instant room / configure room
@@ -437,12 +445,12 @@ locked_state({route, From, _ToNick, Acc,
     {Result, NextState1} =
         case {NS, get_affiliation(From, StateData)} of
             {?NS_MUC_OWNER, owner} ->
-                locked_state_process_owner_iq(From, Query, Lang, IQ#iq.type, StateData);
+                locked_state_process_owner_iq(From, Query, IQ#iq.type, StateData);
             {?NS_DISCO_INFO, owner} ->
                 {process_iq_disco_info(From, IQ#iq.type, Lang, StateData), locked_state};
             _ ->
                 ErrText = <<"This room is locked">>,
-                {{error, mongoose_xmpp_errors:item_not_found(Lang, ErrText)}, locked_state}
+                {{error, mongoose_xmpp_errors:item_not_found(ErrText)}, locked_state}
         end,
     MkQueryResult = fun(Res) ->
                         IQ#iq{type = result,
@@ -456,7 +464,7 @@ locked_state({route, From, _ToNick, Acc,
             {result, InnerRes, StateData2} -> {MkQueryResult(InnerRes), StateData2, NextState1};
             {error, Error} -> {IQ#iq{type = error, sub_el = [Query, Error]}, StateData, NextState1}
         end,
-    ejabberd_router:route(StateData3#state.jid, From, Acc, jlib:iq_to_xml(IQRes)),
+    mongoose_router:route(mongoose_acc:update(StateData3#state.jid, From, jlib:iq_to_xml(IQRes), Acc)),
     case NextState2 of
         stop ->
             {stop, normal, StateData3};
@@ -488,15 +496,17 @@ locked_state(Call, StateData) ->
 
 -spec normal_state({route, From :: jid:jid(), To :: mod_muc:nick(), Acc :: mongoose_acc:t(),
                    Packet :: exml:element()}, state()) -> fsm_return().
-normal_state({route, From, <<>>, _Acc, #xmlel{name = <<"message">>} = Packet}, StateData) ->
+normal_state({route, From, <<>>, Acc, #xmlel{name = <<"message">>} = Packet}, StateData) ->
     Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
     Type = exml_query:attr(Packet, <<"type">>, <<>>),
+    StableID = mongoose_acc:get(stable_stanza_id, value, undefined, Acc),
 
     NewStateData = route_message(#routed_message{
         allowed = can_send_to_conference(From, StateData),
         type = Type,
         from = From,
         packet = Packet,
+        stable_stanza_id = StableID,
         lang = Lang}, StateData),
     next_normal_state(NewStateData);
 normal_state({route, From, <<>>, Acc0, #xmlel{name = <<"iq">>} = Packet}, StateData) ->
@@ -587,7 +597,7 @@ normal_state(_Event, StateData) ->
 
 normal_state({set_admin_items, UJID, Items}, _From,
              #state{hibernate_timeout = Timeout} = StateData) ->
-    case process_admin_items_set(UJID, Items, <<"en">>, StateData) of
+    case process_admin_items_set(UJID, Items, StateData) of
         {result, [], StateData2} ->
             {reply, ok, normal_state, StateData2, Timeout};
         {error, Error} ->
@@ -618,10 +628,14 @@ handle_event({destroy, Reason}, _StateName, StateData) ->
                             end}, StateData),
     ?LOG_INFO(ls(#{what => muc_room_destroyed, text => <<"Destroyed MUC room">>,
                    reason => Reason}, StateData)),
-    add_to_log(room_existence, destroyed, StateData),
     {stop, shutdown, StateData};
 handle_event(destroy, StateName, StateData) ->
     handle_event({destroy, none}, StateName, StateData);
+
+handle_event({remove_user, UserU, UserS}, StateName, StateData) ->
+    S1 = remove_user_from_room(#jid{luser = UserU, lserver = UserS},
+                               <<"user remove">>, StateData),
+    {next_state, StateName, S1};
 
 handle_event({set_affiliations, Affiliations},
              #state{hibernate_timeout = Timeout} = StateName, StateData) ->
@@ -630,9 +644,8 @@ handle_event({set_affiliations, Affiliations},
 handle_event(_Event, StateName, #state{hibernate_timeout = Timeout} = StateData) ->
     {next_state, StateName, StateData, Timeout}.
 
-handle_sync_event({get_disco_item, JID, Lang}, _From, StateName, StateData) ->
-    Reply = get_roomdesc_reply(JID, StateData,
-                   get_roomdesc_tail(StateData, Lang)),
+handle_sync_event({get_disco_item, JID}, _From, StateName, StateData) ->
+    Reply = get_roomdesc_reply(JID, StateData, get_roomdesc_tail(StateData)),
     reply_with_timeout(Reply, StateName, StateData);
 handle_sync_event(get_config, _From, StateName, StateData) ->
     reply_with_timeout({ok, StateData#state.config}, StateName, StateData);
@@ -685,7 +698,7 @@ handle_info(process_room_queue, normal_state, StateData) ->
     case queue:out(StateData#state.room_queue) of
     {{value, {message, From}}, RoomQueue} ->
         Activity = get_user_activity(From, StateData),
-        Packet = Activity#activity.message,
+        RMess = Activity#activity.message,
         NewActivity = Activity#activity{message = undefined},
         StateData1 =
         store_user_activity(
@@ -694,7 +707,7 @@ handle_info(process_room_queue, normal_state, StateData) ->
         StateData1#state{
           room_queue = RoomQueue},
         StateData3 = prepare_room_queue(StateData2),
-        process_groupchat_message(From, Packet, StateData3);
+        process_groupchat_message(From, RMess, StateData3);
     {{value, {presence, From}}, RoomQueue} ->
         Activity = get_user_activity(From, StateData),
         {Nick, Packet} = Activity#activity.presence,
@@ -734,7 +747,7 @@ stop_if_only_owner_is_online(RoomName, 1, #state{users = Users, jid = RoomJID} =
             ItemAttrs = #{<<"affiliation">> => <<"owner">>, <<"role">> => <<"none">>},
             Packet = unavailable_presence(ItemAttrs, <<"Room hibernation">>),
             FromRoom = jid:replace_resource(RoomJID, Nick),
-            ejabberd_router:route(FromRoom, LastUser, Packet),
+            mongoose_router:route(mongoose_acc:new(FromRoom, LastUser, Packet, ?LOCATION)),
             tab_remove_online_user(LJID, State),
             do_stop_persistent_room(RoomName, State);
         _ ->
@@ -766,15 +779,16 @@ terminate(Reason, _StateName, StateData) ->
               Nick = Info#user.nick,
               case Reason of
                   shutdown ->
-                      ejabberd_router:route(
-                        jid:replace_resource(StateData#state.jid, Nick),
-                        Info#user.jid,
-                        Packet);
+                      mongoose_router:route(
+                          mongoose_acc:new(
+                              jid:replace_resource(StateData#state.jid, Nick),
+                              Info#user.jid,
+                              Packet,
+                              ?LOCATION));
                   _ -> ok
               end,
               tab_remove_online_user(LJID, StateData)
       end, StateData#state.users),
-    add_to_log(room_existence, stopped, StateData),
     mod_muc:room_destroyed(StateData#state.host_type,
                            StateData#state.host,
                            StateData#state.room, self()),
@@ -811,15 +825,15 @@ route(Pid, From, ToNick, Acc, Packet) ->
 
 
 -spec process_groupchat_message(jid:simple_jid() | jid:jid(),
-                                exml:element(), state()) -> fsm_return().
-process_groupchat_message(From, #xmlel{name = <<"message">>} = Packet, StateData) ->
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
+                                routed_message(), state()) -> fsm_return().
+process_groupchat_message(From,
+                          #routed_message{packet = #xmlel{name = <<"message">>} = Packet} = RMess,
+                          StateData) ->
     case can_send_to_conference(From, StateData) of
         true ->
-            process_message_from_allowed_user(From, Packet, StateData);
+            process_message_from_allowed_user(From, RMess, StateData);
         false ->
-            send_error_only_occupants(<<"messages">>, Packet, Lang,
-                                      StateData#state.jid, From),
+            send_error_only_occupants(<<"messages">>, Packet, StateData#state.jid, From),
             next_normal_state(StateData)
     end.
 
@@ -861,8 +875,7 @@ is_room_anonymous(#state{config = #config{anonymous = IsAnon}}) ->
 is_user_moderator(UserJID, StateData) ->
     get_role(UserJID, StateData) =:= moderator.
 
-process_message_from_allowed_user(From, Packet, StateData) ->
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
+process_message_from_allowed_user(From, #routed_message{packet = Packet} = RMess, StateData) ->
     {FromNick, Role} = get_participant_data(From, StateData),
     CanSendBroadcasts = can_send_broadcasts(Role, StateData),
     case CanSendBroadcasts of
@@ -871,27 +884,29 @@ process_message_from_allowed_user(From, Packet, StateData) ->
                                                             Packet, StateData),
             case Changed of
                 true ->
-                    broadcast_room_packet(From, FromNick, Role, Packet, NewState);
+                    broadcast_room_packet(From, FromNick, Role, RMess, NewState);
                 false ->
-                    change_subject_error(From, FromNick, Packet, Lang, NewState),
+                    change_subject_error(From, FromNick, Packet, NewState),
                     next_normal_state(NewState)
             end;
         false ->
             ErrText = <<"Visitors are not allowed to send messages to all occupants">>,
-            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:forbidden(Lang, ErrText)),
-            ejabberd_router:route(StateData#state.jid, From, Err),
+            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:forbidden(ErrText)),
+            mongoose_router:route(mongoose_acc:new(StateData#state.jid, From, Err, ?LOCATION)),
             next_normal_state(StateData)
     end.
 
 can_send_broadcasts(Role, StateData) ->
     (Role == moderator)
     or (Role == participant)
-    or ((StateData#state.config)#config.moderated == false).
+    or not (StateData#state.config)#config.moderated.
 
-broadcast_room_packet(From, FromNick, Role, Packet, StateData) ->
+broadcast_room_packet(From, FromNick, Role, RMess, StateData) ->
+    #routed_message{packet = Packet, stable_stanza_id = StableID} = RMess,
     TS = erlang:system_time(microsecond),
     Affiliation = get_affiliation(From, StateData),
     EventData = #{from_nick => FromNick, from_jid => From,
+                  stable_stanza_id => StableID,
                   room_jid => StateData#state.jid, role => Role,
                   affiliation => Affiliation, timestamp => TS},
     FilteredPacket = mongoose_hooks:filter_room_packet(
@@ -907,10 +922,12 @@ broadcast_room_packet(From, FromNick, Role, Packet, StateData) ->
                  affiliations_map => StateData#state.affiliations},
     run_update_inbox_for_muc_hook(StateData#state.host_type, HookInfo),
     maps_foreach(fun(_LJID, Info) ->
-                          ejabberd_router:route(RouteFrom,
-                                                Info#user.jid,
-                                                FilteredPacket)
-                  end, StateData#state.users),
+                     mongoose_router:route(
+                         mongoose_acc:new(RouteFrom,
+                                             Info#user.jid,
+                                             FilteredPacket,
+                                             ?LOCATION))
+                              end, StateData#state.users),
     NewStateData2 = add_message_to_history(FromNick,
                                            From,
                                            FilteredPacket,
@@ -923,17 +940,18 @@ run_update_inbox_for_muc_hook(HostType, HookInfo) ->
     mongoose_hooks:update_inbox_for_muc(HostType, HookInfo),
     ok.
 
-change_subject_error(From, FromNick, Packet, Lang, StateData) ->
+change_subject_error(From, FromNick, Packet, StateData) ->
     Err = case (StateData#state.config)#config.allow_change_subj of
-              true -> mongoose_xmpp_errors:forbidden(Lang, <<"Only moderators and participants are allowed"
+              true -> mongoose_xmpp_errors:forbidden(<<"Only moderators and participants are allowed"
                                               " to change the subject in this room">>);
-              _ -> mongoose_xmpp_errors:forbidden(Lang, <<"Only moderators are allowed"
+              _ -> mongoose_xmpp_errors:forbidden(<<"Only moderators are allowed"
                                            " to change the subject in this room">>)
           end,
-    ejabberd_router:route(jid:replace_resource(StateData#state.jid,
-                                               FromNick),
-                          From,
-                          jlib:make_error_reply(Packet, Err)).
+    mongoose_router:route(
+        mongoose_acc:new(jid:replace_resource(StateData#state.jid, FromNick),
+                         From,
+                         jlib:make_error_reply(Packet, Err),
+                         ?LOCATION)).
 
 change_subject_if_allowed(FromNick, Role, Packet, StateData) ->
     case check_subject(Packet) of
@@ -1020,7 +1038,6 @@ destroy_temporary_room_if_empty(StateData=#state{config=C=#config{}}, NextState)
             ?LOG_INFO(ls(#{what => muc_empty_room_destroyed,
                            text => <<"Destroyed MUC room because it's temporary and empty">>},
                          StateData)),
-            add_to_log(room_existence, destroyed, StateData),
             {stop, normal, StateData};
         _ ->
             case NextState of
@@ -1040,23 +1057,22 @@ next_normal_state(#state{hibernate_timeout = Timeout} = StateData) ->
       Packet :: exml:element().
 process_presence1(From, Nick, #xmlel{name = <<"presence">>} = Packet, StateData = #state{}) ->
     Type = exml_query:attr(Packet, <<"type">>, <<>>),
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
     case Type of
         <<"unavailable">> ->
             process_presence_unavailable(From, Packet, StateData);
         <<"error">> ->
-            process_presence_error(From, Packet, Lang, StateData);
+            process_presence_error(From, Packet, StateData);
         <<>> ->
             case is_new_nick_of_online_user(From, Nick, StateData) of
                 true ->
-                    process_presence_nick_change(From, Nick, Packet, Lang, StateData);
+                    process_presence_nick_change(From, Nick, Packet, StateData);
                 false ->
                     process_simple_presence(From, Packet, StateData);
                 user_is_offline ->
                     %% at this point we know that the presence has no type
                     %% (user wants to enter the room)
                     %% and that the user is not alredy online
-                    handle_new_user(From, Nick, Packet, StateData, Packet)
+                    handle_new_user(From, Nick, Packet, StateData)
             end;
         _NotOnline ->
             StateData
@@ -1071,14 +1087,13 @@ process_simple_presence(From, Packet, StateData) ->
     NewState.
 
 
--spec process_presence_error(jid:simple_jid() | jid:jid(),
-                             exml:element(), ejabberd:lang(), state()) -> state().
-process_presence_error(From, Packet, Lang, StateData) ->
+-spec process_presence_error(jid:simple_jid() | jid:jid(), exml:element(), state()) -> state().
+process_presence_error(From, Packet, StateData) ->
     case is_user_online(From, StateData) of
         true ->
             ErrorText
             = <<"This participant is kicked from the room because he sent an error presence">>,
-            expulse_participant(Packet, From, StateData, service_translations:do(Lang, ErrorText));
+            expulse_participant(Packet, From, StateData, ErrorText);
         _ ->
             StateData
     end.
@@ -1092,8 +1107,7 @@ process_presence_unavailable(From, Packet, StateData) ->
             NewPacket = check_and_strip_visitor_status(From, Packet, StateData),
             NewState = add_user_presence_un(From, NewPacket, StateData),
             send_new_presence_un(From, NewState),
-            Reason = exml_query:path(NewPacket, [{element, <<"status">>}, cdata], <<>>),
-            remove_online_user(From, NewState, Reason);
+            remove_online_user(From, NewState);
         _ ->
             StateData
     end.
@@ -1118,20 +1132,20 @@ choose_nick_change_strategy(From, Nick, StateData) ->
 
 
 -spec process_presence_nick_change(jid:jid(), mod_muc:nick(), exml:element(),
-        ejabberd:lang(), state()) -> state().
-process_presence_nick_change(From, Nick, Packet, Lang, StateData) ->
+        state()) -> state().
+process_presence_nick_change(From, Nick, Packet, StateData) ->
     case choose_nick_change_strategy(From, Nick, StateData) of
         not_allowed_visitor ->
             ErrText = <<"Visitors are not allowed to change their nicknames in this room">>,
-            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_allowed(Lang, ErrText)),
+            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_allowed(ErrText)),
             route_error(Nick, From, Err, StateData);
         conflict_use ->
             ErrText = <<"That nickname is already in use by another occupant">>,
-            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:conflict(Lang, ErrText)),
+            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:conflict(ErrText)),
             route_error(Nick, From, Err, StateData);
         conflict_registered ->
             ErrText = <<"That nickname is registered by another person">>,
-            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:conflict(Lang, ErrText)),
+            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:conflict(ErrText)),
             route_error(Nick, From, Err, StateData);
         allowed ->
             change_nick(From, Nick, StateData)
@@ -1150,22 +1164,28 @@ check_and_strip_visitor_status(From, Packet, StateData) ->
     end.
 
 
--spec handle_new_user(jid:jid(), mod_muc:nick(), exml:element(), state(), exml:element()) ->
+-spec handle_new_user(jid:jid(), mod_muc:nick(), exml:element(), state()) ->
     state().
-handle_new_user(From, Nick = <<>>, _Packet, StateData, Packet) ->
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
+handle_new_user(From, Nick = <<>>, _Packet, StateData) ->
     ErrText = <<"No nickname">>,
     Error =jlib:make_error_reply(
                 #xmlel{name = <<"presence">>},
-                mongoose_xmpp_errors:jid_malformed(Lang, ErrText)),
-    %ejabberd_route(From, To, Packet),
-    ejabberd_router:route(jid:replace_resource(StateData#state.jid, Nick), From, Error),
+                mongoose_xmpp_errors:jid_malformed(ErrText)),
+    mongoose_router:route(
+        mongoose_acc:new(jid:replace_resource(StateData#state.jid, Nick),
+                         From,
+                         Error,
+                         ?LOCATION)),
     StateData;
-handle_new_user(From, Nick, Packet, StateData, Packet) ->
+handle_new_user(From, Nick, Packet, StateData) ->
     case exml_query:path(Packet, [{element, <<"x">>}]) of
         undefined ->
-            Response = kick_stanza_for_old_protocol(Packet),
-            ejabberd_router:route(jid:replace_resource(StateData#state.jid, Nick), From, Response),
+            Response = kick_stanza_for_old_protocol(),
+            mongoose_router:route(
+                mongoose_acc:new(jid:replace_resource(StateData#state.jid, Nick),
+                                 From,
+                                 Response,
+                                 ?LOCATION)),
             StateData;
         _ ->
             add_new_user(From, Nick, Packet, StateData)
@@ -1273,23 +1293,25 @@ affiliation_to_binary(Affiliation) ->
         none    -> <<"none">>
     end.
 
--spec binary_to_role(binary()) -> mod_muc:role().
+-spec binary_to_role(binary()) -> mod_muc:role() | error.
 binary_to_role(Role) ->
     case Role of
         <<"moderator">>     -> moderator;
         <<"participant">>   -> participant;
         <<"visitor">>       -> visitor;
-        <<"none">>          -> none
+        <<"none">>          -> none;
+        _                   -> error
     end.
 
--spec binary_to_affiliation(binary()) -> mod_muc:affiliation().
+-spec binary_to_affiliation(binary()) -> mod_muc:affiliation() | error.
 binary_to_affiliation(Affiliation) ->
     case Affiliation of
         <<"owner">>     -> owner;
         <<"admin">>     -> admin;
         <<"member">>    -> member;
         <<"outcast">>   -> outcast;
-        <<"none">>      -> none
+        <<"none">>      -> none;
+        _               -> error
     end.
 
 
@@ -1346,21 +1368,16 @@ check_error_kick(Packet) ->
 
 -spec get_error_condition(exml:element()) -> binary().
 get_error_condition(Packet) ->
-    case catch get_error_condition2(Packet) of
-        {condition, ErrorCondition} ->
-            ErrorCondition;
-        {'EXIT', _} ->
-            <<"badformed error stanza">>
+    EEls = case exml_query:subelement(Packet, <<"error">>) of
+               #xmlel{children = Children} -> Children;
+               _ -> []
+           end,
+    case [Name || #xmlel{name = Name,
+                         attrs = #{<<"xmlns">> := ?NS_STANZAS},
+                         children = []} <- EEls] of
+        [Condition] -> Condition;
+        _ -> <<"badformed error stanza">>
     end.
-
-
--spec get_error_condition2(exml:element()) -> {condition, binary()}.
-get_error_condition2(Packet) ->
-    #xmlel{children = EEls} = exml_query:subelement(Packet, <<"error">>),
-    [Condition] = [Name || #xmlel{name = Name,
-                                  attrs = #{<<"xmlns">> := ?NS_STANZAS},
-                                  children = []} <- EEls],
-    {condition, Condition}.
 
 
 -spec expulse_participant(exml:element(), jid:jid(), state(), binary()) -> state().
@@ -1389,27 +1406,15 @@ access_persistent(#state{access=Access}) ->
     AccessPersistent.
 
 
--spec set_affiliation(jid:jid(), mod_muc:affiliation(), state()) -> state().
-set_affiliation(JID, Affiliation, StateData)
-        when is_atom(Affiliation) ->
+-spec set_affiliation(jid:jid(),
+                      mod_muc:affiliation() | {mod_muc:affiliation(), term()},
+                      state()) -> state().
+set_affiliation(JID, none, StateData) ->
     LJID = jid:to_bare(jid:to_lower(JID)),
-    Affiliations = case Affiliation of
-               none -> maps:remove(LJID, StateData#state.affiliations);
-               _ -> maps:put(LJID, Affiliation, StateData#state.affiliations)
-           end,
-    StateData#state{affiliations = Affiliations}.
-
-
--spec set_affiliation_and_reason(jid:jid(), mod_muc:affiliation(), term(),
-                                 state()) -> state().
-set_affiliation_and_reason(JID, Affiliation, Reason, StateData)
-        when is_atom(Affiliation) ->
+    StateData#state{affiliations = maps:remove(LJID, StateData#state.affiliations)};
+set_affiliation(JID, AffOrAffReason, StateData) ->
     LJID = jid:to_bare(jid:to_lower(JID)),
-    Affiliations = case Affiliation of
-               none -> maps:remove(LJID, StateData#state.affiliations);
-               _ -> maps:put(LJID, {Affiliation, Reason}, StateData#state.affiliations)
-           end,
-    StateData#state{affiliations = Affiliations}.
+    StateData#state{affiliations = maps:put(LJID, AffOrAffReason, StateData#state.affiliations)}.
 
 
 -spec get_affiliation(jid:jid(), state()) -> mod_muc:affiliation().
@@ -1664,13 +1669,12 @@ add_online_user(JID, Nick, Role, StateData) ->
     Users = maps:put(LJID, Info, StateData#state.users),
     case is_first_session(Nick, StateData) of
         true ->
-            add_to_log(join, Nick, StateData),
             tab_add_online_user(JID, StateData),
             run_join_room_hook(JID, StateData);
         _ ->
             ok
     end,
-    notify_users_modified(StateData#state{users = Users, sessions = Sessions}).
+    StateData#state{users = Users, sessions = Sessions}.
 
 -spec run_join_room_hook(jid:jid(), state()) -> ok.
 run_join_room_hook(JID, #state{room = Room, host = Host, jid = MucJID, server_host = ServerHost}) ->
@@ -1679,17 +1683,11 @@ run_join_room_hook(JID, #state{room = Room, host = Host, jid = MucJID, server_ho
 
 -spec remove_online_user(jid:jid(), state()) -> state().
 remove_online_user(JID, StateData) ->
-    remove_online_user(JID, StateData, <<>>).
-
--spec remove_online_user(jid:jid(), state(), Reason :: binary()) -> state().
-remove_online_user(JID, StateData, Reason) ->
-
     LJID = jid:to_lower(JID),
     {ok, #user{nick = Nick}} =
         maps:find(LJID, StateData#state.users),
     Sessions = case is_last_session(Nick, StateData) of
         true ->
-            add_to_log(leave, {Nick, Reason}, StateData),
             tab_remove_online_user(JID, StateData),
             run_leave_room_hook(JID, StateData),
             maps:remove(Nick, StateData#state.sessions);
@@ -1700,7 +1698,7 @@ remove_online_user(JID, StateData, Reason) ->
     end,
     Users = maps:remove(LJID, StateData#state.users),
 
-    notify_users_modified(StateData#state{users = Users, sessions = Sessions}).
+    StateData#state{users = Users, sessions = Sessions}.
 
 -spec run_leave_room_hook(jid:jid(), state()) -> ok.
 run_leave_room_hook(JID, #state{room = Room, host = Host, jid = MucJID, server_host = ServerHost}) ->
@@ -1742,7 +1740,7 @@ add_user_presence(JID, Presence, StateData) ->
       fun(#user{} = User) ->
               User#user{last_presence = FPresence}
       end, StateData#state.users),
-    notify_users_modified(StateData#state{users = Users}).
+    StateData#state{users = Users}.
 
 
 -spec add_user_presence_un(jid:simple_jid() | jid:jid(), exml:element(),
@@ -1756,7 +1754,7 @@ add_user_presence_un(JID, Presence, StateData) ->
       fun(#user{} = User) ->
               User#user{last_presence = FPresence, role = none}
       end, StateData#state.users),
-    notify_users_modified(StateData#state{users = Users}).
+    StateData#state{users = Users}.
 
 
 -spec is_nick_exists(mod_muc:nick(), state()) -> boolean().
@@ -1851,7 +1849,6 @@ choose_new_user_password_strategy(From, Packet, StateData) ->
 
 -spec add_new_user(jid:jid(), mod_muc:nick(), exml:element(), state()) -> state().
 add_new_user(From, Nick, Packet, StateData) ->
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
     Affiliation = get_affiliation(From, StateData),
     Role = get_default_role(Affiliation, StateData),
     case choose_new_user_strategy(From, Nick, Affiliation, Role, Packet, StateData) of
@@ -1861,30 +1858,30 @@ add_new_user(From, Nick, Packet, StateData) ->
             route_error(Nick, From, Err, StateData);
         user_banned ->
             ErrText = <<"You have been banned from this room">>,
-            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:forbidden(Lang, ErrText)),
+            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:forbidden(ErrText)),
             route_error(Nick, From, Err, StateData);
         require_membership ->
             ErrText = <<"Membership is required to enter this room">>,
             Err = jlib:make_error_reply(
-                Packet, mongoose_xmpp_errors:registration_required(Lang, ErrText)),
+                Packet, mongoose_xmpp_errors:registration_required(ErrText)),
             route_error(Nick, From, Err, StateData);
         conflict_use ->
             ErrText = <<"That nickname is already in use by another occupant">>,
-            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:conflict(Lang, ErrText)),
+            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:conflict(ErrText)),
             route_error(Nick, From, Err, StateData);
         conflict_registered ->
             ErrText = <<"That nickname is registered by another person">>,
-            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:conflict(Lang, ErrText)),
+            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:conflict(ErrText)),
             route_error(Nick, From, Err, StateData);
         require_password ->
             ErrText = <<"A password is required to enter this room">>,
             Err = jlib:make_error_reply(
-                Packet, mongoose_xmpp_errors:not_authorized(Lang, ErrText)),
+                Packet, mongoose_xmpp_errors:not_authorized(ErrText)),
             route_error(Nick, From, Err, StateData);
         invalid_password ->
             ErrText = <<"Incorrect password">>,
             Err = jlib:make_error_reply(
-                Packet, mongoose_xmpp_errors:not_authorized(Lang, ErrText)),
+                Packet, mongoose_xmpp_errors:not_authorized(ErrText)),
             route_error(Nick, From, Err, StateData);
         http_auth ->
             Password = extract_password(Packet),
@@ -1937,7 +1934,7 @@ decode_http_auth_response(Body) ->
         {0, _} ->
             allowed;
         {AuthCode, Msg} ->
-            {invalid_password, iolist_to_binary([integer_to_list(AuthCode), $ , Msg])}
+            {invalid_password, iolist_to_binary([integer_to_list(AuthCode), $\s, Msg])}
     catch
         error:_ -> error
     end.
@@ -1949,18 +1946,15 @@ decode_json_auth_response(Body) ->
     {Code, Msg}.
 
 reply_not_authorized(From, Nick, Packet, StateData, ErrText) ->
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
-    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_authorized(Lang, ErrText)),
+    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_authorized(ErrText)),
     route_error(Nick, From, Err, StateData).
 
 reply_service_unavailable(From, Nick, Packet, StateData, ErrText) ->
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
-    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:service_unavailable(Lang, ErrText)),
+    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:service_unavailable(ErrText)),
     route_error(Nick, From, Err, StateData).
 
 do_add_new_user(From, Nick, #xmlel{children = Els} = Packet,
                 Role, StateData) ->
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
     NewState =
         add_user_presence(
           From, Packet,
@@ -1972,7 +1966,7 @@ do_add_new_user(From, Nick, #xmlel{children = Els} = Packet,
         true ->
             ok;
         _ ->
-            send_subject(From, Lang, StateData)
+            send_subject(From, StateData)
     end,
     case NewState#state.just_created of
         true ->
@@ -2104,17 +2098,23 @@ extract_history([_ | Els], Type) ->
 
 -spec parse_history_val(binary(), binary()) -> false | non_neg_integer().
 parse_history_val(AttrVal, <<"since">>) ->
-    case catch calendar:rfc3339_to_system_time(binary_to_list(AttrVal)) of
-        IntVal when is_integer(IntVal) and (IntVal >= 0) ->
+    try calendar:rfc3339_to_system_time(binary_to_list(AttrVal)) of
+        IntVal when IntVal >= 0 ->
             IntVal;
         _ ->
             false
+    catch
+        _:_ ->
+            false
     end;
 parse_history_val(AttrVal, _) ->
-    case catch binary_to_integer(AttrVal) of
-        IntVal when is_integer(IntVal) and (IntVal >= 0) ->
+    try binary_to_integer(AttrVal) of
+        IntVal when IntVal >= 0 ->
             IntVal;
         _ ->
+            false
+    catch
+        _:_ ->
             false
     end.
 
@@ -2179,7 +2179,7 @@ foreach_user(F, #state{users=Users}) ->
 erase_matched_users(JID, StateData=#state{users=Users, sessions=Sessions}) ->
     LJID = jid:to_lower(JID),
     {NewUsers, NewSessions} = erase_matched_users_map(LJID, Users, Sessions),
-    notify_users_modified(StateData#state{users=NewUsers, sessions=NewSessions}).
+    StateData#state{users=NewUsers, sessions=NewSessions}.
 
 
 -spec erase_matched_users_map(error | jid:simple_jid(),
@@ -2201,7 +2201,7 @@ erase_matched_users_map(LJID, Users, Sessions) ->
 update_matched_users(F, JID, StateData=#state{users=Users}) ->
     LJID = jid:to_lower(JID),
     NewUsers = update_matched_users_map(F, LJID, Users),
-    notify_users_modified(StateData#state{users=NewUsers}).
+    StateData#state{users=NewUsers}.
 
 
 -spec update_matched_users_map(fun((user()) -> user()),
@@ -2266,8 +2266,8 @@ send_new_presence_to(NJID, Reason, Receivers, StateData) ->
 send_new_presence_to_single(NJID, #user{jid = RealJID, nick = Nick, last_presence = Presence},
                             BAffiliation, BRole, Reason, ReceiverInfo, StateData) ->
     ItemAttrs =
-    case (ReceiverInfo#user.role == moderator) orelse
-         ((StateData#state.config)#config.anonymous == false) of
+        case (ReceiverInfo#user.role == moderator) orelse
+                 not (StateData#state.config)#config.anonymous of
         true ->
             #{<<"jid">> => jid:to_binary(RealJID),
               <<"affiliation">> => BAffiliation,
@@ -2288,26 +2288,13 @@ send_new_presence_to_single(NJID, #user{jid = RealJID, nick = Nick, last_presenc
                  false ->
                      []
              end,
-    Status2 = case (NJID == ReceiverInfo#user.jid) of
+    Status2 = case NJID == ReceiverInfo#user.jid of
                   true ->
-                      Status0 = case (StateData#state.config)#config.logging of
-                                    true ->
-                                        [status_code(170) | Status];
-                                    false ->
-                                        Status
+                      Status1 = case (StateData#state.config)#config.anonymous of
+                                    false -> [status_code(100) | Status];
+                                    true -> Status
                                 end,
-                      Status1 = case ((StateData#state.config)#config.anonymous==false) of
-                                    true ->
-                                        [status_code(100) | Status0];
-                                    false ->
-                                        Status0
-                                end,
-                      case ((NJID == ReceiverInfo#user.jid)==true) of
-                          true ->
-                              [status_code(110) | Status1];
-                          false ->
-                              Status1
-                      end;
+                      [status_code(110) | Status1];
                   false ->
                       Status
               end,
@@ -2316,8 +2303,11 @@ send_new_presence_to_single(NJID, #user{jid = RealJID, nick = Nick, last_presenc
                [#xmlel{name = <<"x">>, attrs = #{<<"xmlns">> => ?NS_MUC_USER},
                        children = [#xmlel{name = <<"item">>, attrs = ItemAttrs,
                                           children = ItemEls} | Status2]}]),
-    ejabberd_router:route(jid:replace_resource(StateData#state.jid, Nick),
-                          ReceiverInfo#user.jid, Packet).
+    mongoose_router:route(
+        mongoose_acc:new(jid:replace_resource(StateData#state.jid, Nick),
+                         ReceiverInfo#user.jid,
+                         Packet,
+                         ?LOCATION)).
 
 -spec send_existing_presences(jid:jid(), state()) -> 'ok'.
 send_existing_presences(ToJID, StateData) ->
@@ -2343,7 +2333,7 @@ send_existing_presence({_LJID, #user{jid = FromJID, nick = FromNick,
                        Role, RealToJID, StateData) ->
     FromAffiliation = get_affiliation(FromJID, StateData),
     ItemAttrs =
-    case (Role == moderator) orelse ((StateData#state.config)#config.anonymous == false) of
+    case (Role == moderator) orelse not (StateData#state.config)#config.anonymous of
         true ->
             #{<<"jid">> => jid:to_binary(FromJID),
               <<"affiliation">> => affiliation_to_binary(FromAffiliation),
@@ -2358,15 +2348,17 @@ send_existing_presence({_LJID, #user{jid = FromJID, nick = FromNick,
                        attrs = #{<<"xmlns">> => ?NS_MUC_USER},
                        children = [#xmlel{name = <<"item">>,
                                           attrs = ItemAttrs}]}]),
-    ejabberd_router:route(jid:replace_resource(StateData#state.jid, FromNick), RealToJID, Packet).
+    mongoose_router:route(
+        mongoose_acc:new(jid:replace_resource(StateData#state.jid, FromNick),
+                         RealToJID,
+                         Packet,
+                         ?LOCATION)).
 
 -spec send_config_update(atom(), state()) -> 'ok'.
 send_config_update(Type, StateData) ->
     Status = case Type of
-            logging_enabled     -> <<"170">>;
-            logging_disabled    -> <<"171">>;
-            nonanonymous        -> <<"172">>;
-            semianonymous       -> <<"173">>
+            nonanonymous  -> <<"172">>;
+            semianonymous -> <<"173">>
         end,
     Message = jlib:make_config_change_message(Status),
     send_to_all_users(Message, StateData).
@@ -2383,7 +2375,7 @@ send_invitation(From, To, Reason, StateData=#state{host=Host,
         true -> Config#config.password
     end,
     Packet = jlib:make_invitation(jid:to_bare(From), Password, Reason),
-    ejabberd_router:route(RoomJID, To, Packet).
+    mongoose_router:route(mongoose_acc:new(RoomJID, To, Packet, ?LOCATION)).
 
 
 -spec change_nick(jid:jid(), binary(), state()) -> state().
@@ -2399,9 +2391,8 @@ change_nick(JID, Nick, StateData) ->
       end, StateData#state.users),
     {ok, JIDs} = maps:find(OldNick, StateData#state.sessions),
     Sessions = maps:remove(OldNick, maps:put(Nick, JIDs, StateData#state.sessions)),
-    NewStateData = notify_users_modified(StateData#state{users = Users, sessions = Sessions}),
+    NewStateData = StateData#state{users = Users, sessions = Sessions},
     send_nick_changing(JID, OldNick, NewStateData),
-    add_to_log(nickchange, {OldNick, Nick}, StateData),
     NewStateData.
 
 
@@ -2436,18 +2427,24 @@ send_nick_change(Presence, OldNick, JID, RealJID, Affiliation, Role,
                             end,
     Unavailable = nick_unavailable_presence(MaybePublicJID, Nick, Affiliation,
                                             Role, MaybeSelfPresenceCode),
-    ejabberd_router:route(jid:replace_resource(S#state.jid, OldNick),
-                          Info#user.jid, Unavailable),
+    mongoose_router:route(
+        mongoose_acc:new(jid:replace_resource(S#state.jid, OldNick),
+                         Info#user.jid,
+                         Unavailable,
+                         ?LOCATION)),
     Available = nick_available_presence(Presence, MaybePublicJID, Affiliation,
                                         Role, MaybeSelfPresenceCode),
-    ejabberd_router:route(jid:replace_resource(S#state.jid, Nick),
-                          Info#user.jid, Available).
+    mongoose_router:route(
+        mongoose_acc:new(jid:replace_resource(S#state.jid, Nick),
+                         Info#user.jid,
+                         Available,
+                         ?LOCATION)).
 
 -spec is_nick_change_public(user(), config()) -> boolean().
 is_nick_change_public(UserInfo, RoomConfig) ->
     UserInfo#user.role == moderator
     orelse
-    RoomConfig#config.anonymous == false.
+    not RoomConfig#config.anonymous.
 
 -spec status_code(integer()) -> exml:element().
 status_code(Code) ->
@@ -2568,7 +2565,6 @@ add_message_to_history(FromNick, FromJID, Packet, StateData) ->
     Size = element_size(SPacket),
     Q1 = lqueue_in({FromNick, TSPacket, HaveSubject, SystemTime, Size},
            StateData#state.history),
-    add_to_log(text, {FromNick, Packet}, StateData),
     mongoose_hooks:room_packet(StateData#state.host,
                                FromNick, FromJID, StateData#state.jid, Packet),
     StateData#state{history = Q1}.
@@ -2578,25 +2574,23 @@ add_message_to_history(FromNick, FromJID, Packet, StateData) ->
 send_history(JID, Shift, StateData) ->
     lists:foldl(
       fun({Nick, Packet, HaveSubject, _TimeStamp, _Size}, B) ->
-          ejabberd_router:route(
-        jid:replace_resource(StateData#state.jid, Nick),
-        JID,
-        Packet),
+          mongoose_router:route(
+              mongoose_acc:new(
+                  jid:replace_resource(StateData#state.jid, Nick),
+                  JID,
+                  Packet, ?LOCATION)),
           B or HaveSubject
       end, false, lists:nthtail(Shift, lqueue_to_list(StateData#state.history))).
 
 
--spec send_subject(jid:jid(), ejabberd:lang(), state()) -> mongoose_acc:t().
-send_subject(JID, _Lang, StateData = #state{subject = <<>>, subject_author = <<>>}) ->
+-spec send_subject(jid:jid(), state()) -> mongoose_acc:t().
+send_subject(JID, StateData = #state{subject = <<>>, subject_author = <<>>}) ->
     Packet = #xmlel{name = <<"message">>,
                     attrs = #{<<"type">> => <<"groupchat">>},
                     children = [#xmlel{name = <<"subject">>},
                                 #xmlel{name = <<"body">>}]},
-    ejabberd_router:route(
-        StateData#state.jid,
-        JID,
-        Packet);
-send_subject(JID, _Lang, StateData) ->
+    mongoose_router:route(mongoose_acc:new(StateData#state.jid, JID, Packet, ?LOCATION));
+send_subject(JID, StateData) ->
     Subject = StateData#state.subject,
     TimeStamp = StateData#state.subject_timestamp,
     RoomJID = StateData#state.jid,
@@ -2608,7 +2602,7 @@ send_subject(JID, _Lang, StateData) ->
                                        attrs = #{<<"xmlns">> => ?NS_DELAY,
                                                  <<"from">> => jid:to_binary(RoomJID),
                                                  <<"stamp">> => TimeStamp}}]},
-    ejabberd_router:route(RoomJID, JID, Packet).
+    mongoose_router:route(mongoose_acc:new(RoomJID, JID, Packet, ?LOCATION)).
 
 
 -spec check_subject(exml:element()) -> undefined | binary().
@@ -2627,12 +2621,12 @@ can_change_subject(Role, StateData) ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 % Admin stuff
 
--spec process_iq_admin(jid:jid(), get | set, ejabberd:lang(), exml:element(), state()) ->
+-spec process_iq_admin(jid:jid(), get | set, exml:element(), state()) ->
     state() | {error, exml:element()}.
-process_iq_admin(From, set, Lang, SubEl, StateData) ->
+process_iq_admin(From, set, SubEl, StateData) ->
     #xmlel{children = Items} = SubEl,
-    process_admin_items_set(From, Items, Lang, StateData);
-process_iq_admin(From, get, Lang, SubEl, StateData) ->
+    process_admin_items_set(From, Items, StateData);
+process_iq_admin(From, get, SubEl, StateData) ->
     case exml_query:subelement(SubEl, <<"item">>) of
         undefined ->
             {error, mongoose_xmpp_errors:bad_request()};
@@ -2650,10 +2644,10 @@ process_iq_admin(From, get, Lang, SubEl, StateData) ->
                     {result, Items, StateData};
                 {_, {role, _}} ->
                     ErrText = <<"Moderator privileges required">>,
-                    {error, mongoose_xmpp_errors:forbidden(Lang, ErrText)};
+                    {error, mongoose_xmpp_errors:forbidden(ErrText)};
                 {_, {affiliation, _}} ->
                     ErrText = <<"Administrator privileges required">>,
-                    {error, mongoose_xmpp_errors:forbidden(Lang, ErrText)};
+                    {error, mongoose_xmpp_errors:forbidden(ErrText)};
                 {_, Error} ->
                     Error
             end
@@ -2666,13 +2660,13 @@ extract_role_or_affiliation(Item) ->
         {undefined, undefined} ->
             {error, mongoose_xmpp_errors:bad_request()};
         {undefined, BAffiliation} ->
-            case catch binary_to_affiliation(BAffiliation) of
-                {'EXIT', _} -> {error, mongoose_xmpp_errors:bad_request()};
+            case binary_to_affiliation(BAffiliation) of
+                error -> {error, mongoose_xmpp_errors:bad_request()};
                 Affiliation -> {affiliation, Affiliation}
             end;
         {BRole, _} ->
-            case catch binary_to_role(BRole) of
-                {'EXIT', _} -> {error, mongoose_xmpp_errors:bad_request()};
+            case binary_to_role(BRole) of
+                error -> {error, mongoose_xmpp_errors:bad_request()};
                 Role -> {role, Role}
             end
     end.
@@ -2752,12 +2746,12 @@ search_affiliation(Affiliation, StateData) when is_atom(Affiliation) ->
     maps:to_list(maps:filter(F, StateData#state.affiliations)).
 
 
--spec process_admin_items_set(jid:jid(), [exml:element(), ...], ejabberd:lang(), state()) ->
+-spec process_admin_items_set(jid:jid(), [exml:element(), ...], state()) ->
     {'error', exml:element()} | {'result', [], state()}.
-process_admin_items_set(UJID, Items, Lang, StateData) ->
+process_admin_items_set(UJID, Items, StateData) ->
     UAffiliation = get_affiliation(UJID, StateData),
     URole = get_role(UJID, StateData),
-    case find_changed_items(UJID, UAffiliation, URole, Items, Lang, StateData, []) of
+    case find_changed_items(UJID, UAffiliation, URole, Items, StateData, []) of
         {result, Res} ->
             %% TODO Pass Acc here
             ?LOG_INFO(ls(#{what => muc_admin_query, text => <<"Processing MUC admin query">>,
@@ -2789,26 +2783,9 @@ process_admin_item_set_unsafe({JID, affiliation, owner, _}, _UJID, SD)
     %% If the provided JID does not have username,
     %% ignore the affiliation completely
     SD;
-process_admin_item_set_unsafe({JID, role, none, Reason}, _UJID, SD) ->
-    safe_send_kickban_presence(JID, Reason, <<"307">>, SD),
-    set_role(JID, none, SD);
-process_admin_item_set_unsafe({JID, affiliation, none, Reason}, _UJID, SD) ->
-    case  (SD#state.config)#config.members_only of
-        true ->
-            safe_send_kickban_presence(JID, Reason, <<"321">>, none, SD),
-            SD1 = set_affiliation_and_reason(JID, none, Reason, SD),
-            set_role(JID, none, SD1);
-        _ ->
-            SD1 = set_affiliation_and_reason(JID, none, Reason, SD),
-            send_update_presence(JID, Reason, SD1),
-            SD1
-    end;
-process_admin_item_set_unsafe({JID, affiliation, outcast, Reason}, _UJID, SD) ->
-    safe_send_kickban_presence(JID, Reason, <<"301">>, outcast, SD),
-    set_affiliation_and_reason(JID, outcast, Reason, set_role(JID, none, SD));
 process_admin_item_set_unsafe({JID, affiliation, A, Reason}, _UJID, SD)
-  when (A == admin) or (A == owner) ->
-    SD1 = set_affiliation_and_reason(JID, A, Reason, SD),
+  when (A == admin) orelse (A == owner) ->
+    SD1 = set_affiliation(JID, {A, Reason}, SD),
     SD2 = set_role(JID, moderator, SD1),
     send_update_presence(JID, Reason, SD2),
     SD2;
@@ -2817,64 +2794,79 @@ process_admin_item_set_unsafe({JID, affiliation, member, Reason}, UJID, SD) ->
         true -> send_invitation(UJID, JID, Reason, SD);
         _ -> ok
     end,
-    SD1 = set_affiliation_and_reason(JID, member, Reason, SD),
+    SD1 = set_affiliation(JID, {member, Reason}, SD),
     SD2 = set_role(JID, participant, SD1),
     send_update_presence(JID, Reason, SD2),
     SD2;
+process_admin_item_set_unsafe({JID, affiliation, outcast, Reason}, _UJID, SD) ->
+    safe_send_kickban_presence(JID, Reason, <<"301">>, outcast, SD),
+    set_affiliation(JID, {outcast, Reason}, set_role(JID, none, SD));
+process_admin_item_set_unsafe({JID, affiliation, none, Reason}, _UJID, SD) ->
+    remove_user_from_room(JID, Reason, SD);
+process_admin_item_set_unsafe({JID, role, none, Reason}, _UJID, SD) ->
+    safe_send_kickban_presence(JID, Reason, <<"307">>, SD),
+    set_role(JID, none, SD);
 process_admin_item_set_unsafe({JID, role, Role, Reason}, _UJID, SD) ->
     SD1 = set_role(JID, Role, SD),
-    catch send_new_presence(JID, Reason, SD1),
+    try send_new_presence(JID, Reason, SD1) catch _:_ -> ok end,
     SD1;
-process_admin_item_set_unsafe({JID, affiliation, A, Reason}, _UJID, SD) ->
-    SD1 = set_affiliation(JID, A, SD),
-    send_update_presence(JID, Reason, SD1),
-    SD1.
+process_admin_item_set_unsafe({JID, nick, <<>>, _Reason}, _UJID, SD) ->
+    mod_muc:unset_nick(SD#state.host_type, SD#state.host, JID),
+    SD;
+process_admin_item_set_unsafe({JID, nick, Nick, _Reason}, _UJID, SD) ->
+    mod_muc:set_nick(SD#state.host_type, SD#state.host, JID, Nick),
+    SD.
+
+remove_user_from_room(JID, Reason, SD) ->
+    case (SD#state.config)#config.members_only of
+        true ->
+            safe_send_kickban_presence(JID, Reason, <<"321">>, none, SD),
+            SD1 = set_affiliation(JID, none, SD),
+            set_role(JID, none, SD1);
+        _ ->
+            SD1 = set_affiliation(JID, none, SD),
+            send_update_presence(JID, Reason, SD1),
+            SD1
+    end.
 
 -type res_row() :: {jid:simple_jid() | jid:jid(),
-                    'affiliation' | 'role', any(), any()}.
+                    'affiliation' | 'role' | 'nick', any(), any()}.
 -type find_changed_items_res() :: {'error', exml:element()} | {'result', [res_row()]}.
 -spec find_changed_items(jid:jid(), mod_muc:affiliation(), mod_muc:role(),
-                         [exml:element()], ejabberd:lang(), state(), [res_row()]) ->
+                         [exml:element()], state(), [res_row()]) ->
     find_changed_items_res().
-find_changed_items(_UJID, _UAffiliation, _URole, [], _Lang, _StateData, Res) ->
+find_changed_items(_UJID, _UAffiliation, _URole, [], _StateData, Res) ->
     {result, Res};
-find_changed_items(UJID, UAffiliation, URole, [#xmlcdata{} | Items],
-                   Lang, StateData, Res) ->
-    find_changed_items(UJID, UAffiliation, URole, Items, Lang, StateData, Res);
-find_changed_items(UJID, UAffiliation, URole,
-                   [#xmlel{name = <<"item">>} = Item | Items],
-                   Lang, StateData, Res) ->
-    case get_affected_jid(Item, Lang, StateData) of
+find_changed_items(UJID, UAffiliation, URole, [#xmlcdata{} | Items], StateData, Res) ->
+    find_changed_items(UJID, UAffiliation, URole, Items, StateData, Res);
+find_changed_items(UJID, UAffiliation, URole, [#xmlel{name = <<"item">>} = Item | Items],
+                   StateData, Res) ->
+    case get_affected_jid(Item, StateData) of
         {value, JID} ->
-            check_changed_item(UJID, UAffiliation, URole, JID, Item, Items, Lang, StateData, Res);
+            check_changed_item(UJID, UAffiliation, URole, JID, Item, Items, StateData, Res);
         Err ->
             Err
     end;
-find_changed_items(_UJID, _UAffiliation, _URole, _Items, _Lang, _StateData, _Res) ->
+find_changed_items(_UJID, _UAffiliation, _URole, _Items, _StateData, _Res) ->
     {error, mongoose_xmpp_errors:bad_request()}.
 
--spec get_affected_jid(Item :: exml:element(),
-                       Lang :: ejabberd:lang(),
-                       StateData :: state()) ->
+-spec get_affected_jid(Item :: exml:element(), StateData :: state()) ->
     {value,jid:jid()} | {error, exml:element()}.
-get_affected_jid(Item, Lang, StateData) ->
+get_affected_jid(Item, StateData) ->
     case {exml_query:attr(Item, <<"jid">>), exml_query:attr(Item, <<"nick">>)} of
         {S, _} when undefined =/= S ->
             case jid:from_binary(S) of
                 error ->
-                    ErrText = <<(service_translations:do(Lang, <<"Jabber ID ">>))/binary,
-                                S/binary, (service_translations:do(Lang, <<" is invalid">>))/binary>>,
-                    {error, mongoose_xmpp_errors:not_acceptable(Lang, ErrText)};
+                    ErrText = <<"Jabber ID ", S/binary, " is invalid">>,
+                    {error, mongoose_xmpp_errors:not_acceptable(ErrText)};
                 J ->
                     {value, J}
             end;
         {_, N} when undefined =/= N ->
             case find_jids_by_nick(N, StateData) of
                 [] ->
-                    ErrText
-                    = <<(service_translations:do(Lang, <<"Nickname ">>))/binary, N/binary,
-                        (service_translations:do(Lang, <<" does not exist in the room">>))/binary>>,
-                    {error, mongoose_xmpp_errors:not_acceptable(Lang, ErrText)};
+                    ErrText = <<"Nickname ", N/binary, " does not exist in the room">>,
+                    {error, mongoose_xmpp_errors:not_acceptable(ErrText)};
                 [FirstSessionJid | _RestOfSessions] ->
                     {value, FirstSessionJid}
             end;
@@ -2883,12 +2875,12 @@ get_affected_jid(Item, Lang, StateData) ->
     end.
 
 -spec check_changed_item(jid:jid(), mod_muc:affiliation(), mod_muc:role(),jid:jid(), exml:element(),
-                         [exml:element()], ejabberd:lang(), state(), [res_row()]) ->
+                         [exml:element()], state(), [res_row()]) ->
     find_changed_items_res().
-check_changed_item(UJID, UAffiliation, URole, JID, Item, Items, Lang, StateData, Res) ->
+check_changed_item(UJID, UAffiliation, URole, JID, Item, Items, StateData, Res) ->
     TAffiliation = get_affiliation(JID, StateData),
     TRole = get_role(JID, StateData),
-    case which_property_changed(Item, Lang) of
+    case which_property_changed(Item) of
         {role, Role} ->
             ServiceAf = get_service_affiliation(JID, StateData),
             CanChangeRA =
@@ -2899,9 +2891,8 @@ check_changed_item(UJID, UAffiliation, URole, JID, Item, Items, Lang, StateData,
                 _ -> false
             end,
             case CanChangeRA of
-                nothing -> find_changed_items(UJID, UAffiliation, URole,
-                                              Items, Lang, StateData, Res);
-                true -> find_changed_items(UJID, UAffiliation, URole, Items, Lang, StateData,
+                nothing -> find_changed_items(UJID, UAffiliation, URole, Items, StateData, Res);
+                true -> find_changed_items(UJID, UAffiliation, URole, Items, StateData,
                                            [{JID, role, Role, decode_reason(Item)} | Res]);
                 _ -> {error, mongoose_xmpp_errors:not_allowed()}
             end;
@@ -2918,16 +2909,46 @@ check_changed_item(UJID, UAffiliation, URole, JID, Item, Items, Lang, StateData,
                     false
             end,
             case CanChangeRA of
-                nothing -> find_changed_items(UJID, UAffiliation, URole, Items,
-                                              Lang, StateData, Res);
-                true -> find_changed_items(UJID, UAffiliation, URole, Items, Lang, StateData,
-                                           [{jid:to_bare(JID), affiliation,
-                                             Affiliation, decode_reason(Item)} | Res]);
+                nothing -> check_reserved_nick(UJID, UAffiliation, URole, JID, Item, Items,
+                                               StateData, Res);
+                true ->
+                    AffRow = {jid:to_bare(JID), affiliation,
+                              Affiliation, decode_reason(Item)},
+                    check_reserved_nick(UJID, UAffiliation, URole, JID, Item, Items,
+                                        StateData, [AffRow | Res]);
                 cancel -> {error, mongoose_xmpp_errors:not_allowed()};
                 false -> {error, mongoose_xmpp_errors:forbidden()}
             end;
         Err -> Err
     end.
+
+-spec check_reserved_nick(jid:jid(), mod_muc:affiliation(), mod_muc:role(), jid:jid(),
+                          exml:element(), [exml:element()], state(), [res_row()]) ->
+    find_changed_items_res().
+check_reserved_nick(UJID, UAffiliation, URole, JID, Item, Items, StateData, Res) ->
+    case exml_query:attr(Item, <<"nick">>) of
+        undefined ->
+            find_changed_items(UJID, UAffiliation, URole, Items, StateData, Res);
+        Nick when UAffiliation =:= owner; UAffiliation =:= admin ->
+            case can_use_reserved_nick(JID, Nick, StateData) of
+                true ->
+                    Row = {jid:to_bare(JID), nick, Nick, decode_reason(Item)},
+                    find_changed_items(UJID, UAffiliation, URole, Items, StateData,
+                                       [Row | Res]);
+                false ->
+                    {error, mongoose_xmpp_errors:conflict()}
+            end;
+        _ ->
+            {error, mongoose_xmpp_errors:forbidden()}
+    end.
+
+-spec can_use_reserved_nick(jid:jid(), mod_muc:nick(), state()) -> boolean().
+can_use_reserved_nick(_JID, <<>>, _StateData) ->
+    %% Unsetting a reserved nickname is always allowed
+    true;
+can_use_reserved_nick(JID, Nick, StateData) ->
+    mod_muc:can_use_nick(StateData#state.host_type, StateData#state.host,
+                         jid:to_bare(JID), Nick).
 
 -spec is_owner(UJID ::jid:jid(), StateData :: state()) -> boolean().
 is_owner(UJID, StateData) ->
@@ -2936,27 +2957,25 @@ is_owner(UJID, StateData) ->
         _ -> true
     end.
 
--spec which_property_changed(Item :: exml:element(), Lang :: ejabberd:lang()) ->
+-spec which_property_changed(Item :: exml:element()) ->
     {affiliation, mod_muc:affiliation()} | {role, mod_muc:role()} | {error, exml:element()}.
-which_property_changed(Item, Lang) ->
+which_property_changed(Item) ->
     case {exml_query:attr(Item, <<"role">>), exml_query:attr(Item, <<"affiliation">>)} of
         {undefined, undefined} ->
             {error, mongoose_xmpp_errors:bad_request()};
         {undefined, BAffiliation} ->
-            case catch binary_to_affiliation(BAffiliation) of
-                {'EXIT', _} ->
-                    ErrText1 = <<(service_translations:do(Lang, <<"Invalid affiliation ">>))/binary,
-                                 BAffiliation/binary>>,
-                    {error, mongoose_xmpp_errors:not_acceptable(Lang, ErrText1)};
+            case binary_to_affiliation(BAffiliation) of
+                error ->
+                    ErrText1 = <<"Invalid affiliation ", BAffiliation/binary>>,
+                    {error, mongoose_xmpp_errors:not_acceptable(ErrText1)};
                 Affiliation ->
                     {affiliation, Affiliation}
             end;
         {BRole, _} ->
-            case catch binary_to_role(BRole) of
-                {'EXIT', _} ->
-                    ErrText1 = <<(service_translations:do(Lang, <<"Invalid role ">>))/binary,
-                                 BRole/binary>>,
-                    {error, mongoose_xmpp_errors:bad_request(Lang, ErrText1)};
+            case binary_to_role(BRole) of
+                error ->
+                    ErrText1 = <<"Invalid role ", BRole/binary>>,
+                    {error, mongoose_xmpp_errors:bad_request(ErrText1)};
                 Role ->
                     {role, Role}
             end
@@ -3074,8 +3093,7 @@ safe_send_kickban_presence(JID, Reason, Code, NewAffiliation, StateData) ->
                             Reason :: binary(), Code :: binary(),
                             mod_muc:affiliation(), state()) -> any().
 send_kickban_presence(JID, Reason, Code, NewAffiliation, StateData) ->
-    foreach_matched_user(fun(#user{nick = Nick, jid = J}) ->
-      add_to_log(kickban, {Nick, Reason, Code}, StateData),
+    foreach_matched_user(fun(#user{jid = J}) ->
       tab_remove_online_user(J, StateData),
       send_kickban_presence1(J, Reason, Code, NewAffiliation, StateData)
     end, JID, StateData).
@@ -3092,7 +3110,7 @@ send_kickban_presence1(UJID, Reason, Code, Affiliation, StateData) ->
     F = fun(Info) ->
           JidAttrList =
             case (Info#user.role == moderator) orelse
-                 ((StateData#state.config)#config.anonymous == false) of
+                                 not (StateData#state.config)#config.anonymous of
                 true -> #{<<"jid">> => BannedJIDString};
                 false -> #{}
                 end,
@@ -3113,11 +3131,13 @@ send_kickban_presence1(UJID, Reason, Code, Affiliation, StateData) ->
                                                                 children = ItemEls},
                                                          #xmlel{name = <<"status">>,
                                                                 attrs = #{<<"code">> => Code}}]}]},
-          ejabberd_router:route(
-        jid:replace_resource(StateData#state.jid, Nick),
-        Info#user.jid,
-        Packet)
-      end,
+        mongoose_router:route(
+            mongoose_acc:new(
+                jid:replace_resource(StateData#state.jid, Nick),
+                Info#user.jid,
+                Packet,
+                ?LOCATION))
+        end,
     foreach_user(F, StateData).
 
 
@@ -3125,29 +3145,26 @@ send_kickban_presence1(UJID, Reason, Code, Affiliation, StateData) ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 % Owner stuff
 
--spec process_iq_owner(jid:jid(), get | set, ejabberd:lang(), exml:element(),
-                       state(), statename()) ->
+-spec process_iq_owner(jid:jid(), get | set, exml:element(), state(), statename()) ->
     {error, exml:element()} | {result, [exml:child()], state() | stop}.
-process_iq_owner(From, Type, Lang, SubEl, StateData, StateName) ->
+process_iq_owner(From, Type, SubEl, StateData, StateName) ->
     case get_affiliation(From, StateData) of
         owner ->
-            process_authorized_iq_owner(From, Type, Lang, SubEl, StateData, StateName);
+            process_authorized_iq_owner(From, Type, SubEl, StateData, StateName);
         _ ->
             ErrText = <<"Owner privileges required">>,
-            {error, mongoose_xmpp_errors:forbidden(Lang, ErrText)}
+            {error, mongoose_xmpp_errors:forbidden(ErrText)}
     end.
 
--spec process_authorized_iq_owner(jid:jid(), get | set, ejabberd:lang(), exml:element(),
-                                  state(), statename()) ->
+-spec process_authorized_iq_owner(jid:jid(), get | set, exml:element(), state(), statename()) ->
     {error, exml:element()} | {result, [exml:child()], state() | stop}.
-process_authorized_iq_owner(From, set, Lang, SubEl, StateData, StateName) ->
+process_authorized_iq_owner(From, set, SubEl, StateData, StateName) ->
     #xmlel{children = Els} = SubEl,
     case jlib:remove_cdata(Els) of
         [#xmlel{name = <<"destroy">>} = SubEl1] ->
             ?LOG_INFO(ls(#{what => muc_room_destroy,
                            text => <<"Destroyed MUC room by the owner">>,
                            from_jid => jid:to_binary(From)}, StateData)),
-            add_to_log(room_existence, destroyed, StateData),
             destroy_room(SubEl1, StateData);
         [XEl] ->
             case {mongoose_data_forms:parse_form(XEl), StateName} of
@@ -3156,7 +3173,6 @@ process_authorized_iq_owner(From, set, Lang, SubEl, StateData, StateName) ->
                                    text => <<"Received cancel before the room was configured "
                                              "- destroy room">>,
                                    from_jid => jid:to_binary(From)}, StateData)),
-                    add_to_log(room_existence, destroyed, StateData),
                     destroy_room(XEl, StateData);
                 {#{type := <<"cancel">>}, normal_state} ->
                     %% received cancel when room was configured - continue without changes
@@ -3164,23 +3180,22 @@ process_authorized_iq_owner(From, set, Lang, SubEl, StateData, StateName) ->
                 {#{type := <<"submit">>, kvs := KVs}, _} ->
                     process_authorized_submit_owner(From, maps:to_list(KVs), StateData);
                 {{error, Msg}, _} ->
-                    {error, mongoose_xmpp_errors:bad_request(Lang, Msg)};
+                    {error, mongoose_xmpp_errors:bad_request(Msg)};
                 _ ->
-                    {error, mongoose_xmpp_errors:bad_request(Lang, <<"Invalid form type">>)}
+                    {error, mongoose_xmpp_errors:bad_request(<<"Invalid form type">>)}
             end;
         _ ->
             {error, mongoose_xmpp_errors:bad_request()}
     end;
-process_authorized_iq_owner(From, get, Lang, SubEl, StateData, _StateName) ->
+process_authorized_iq_owner(From, get, SubEl, StateData, _StateName) ->
     case exml_query:path(SubEl, [{element, <<"item">>}, {attr, <<"affiliation">>}]) of
         undefined ->
-            get_config(Lang, StateData, From);
+            get_config(StateData, From);
         BAffiliation ->
-            case catch binary_to_affiliation(BAffiliation) of
-                {'EXIT', _} ->
-                    InvAffT = service_translations:do(Lang, <<"Invalid affiliation ">>),
-                    ErrText = <<InvAffT/binary, BAffiliation/binary>>,
-                    {error, mongoose_xmpp_errors:not_acceptable(Lang, ErrText)};
+            case binary_to_affiliation(BAffiliation) of
+                error ->
+                    ErrText = <<"Invalid affiliation ", BAffiliation/binary>>,
+                    {error, mongoose_xmpp_errors:not_acceptable(ErrText)};
                 Affiliation ->
                     Items = items_with_affiliation(Affiliation, StateData),
                     {result, Items, StateData}
@@ -3196,25 +3211,12 @@ process_authorized_submit_owner(_From, [], StateData) ->
     {result, [], StateData};
 process_authorized_submit_owner(From, XData, StateData) ->
     %attempt to configure
-    case is_allowed_log_change(XData, StateData, From)
-         andalso is_allowed_persistent_change(XData, StateData, From)
+    case is_allowed_persistent_change(XData, StateData, From)
          andalso is_allowed_room_name_desc_limits(XData, StateData)
          andalso is_password_settings_correct(XData, StateData) of
         true -> set_config(XData, StateData);
-        false -> {error, mongoose_xmpp_errors:not_acceptable(<<"en">>, <<"not allowed to configure">>)}
+        false -> {error, mongoose_xmpp_errors:not_acceptable(<<"not allowed to configure">>)}
     end.
-
--spec is_allowed_log_change([{binary(), [binary()]}], state(), jid:jid()) -> boolean().
-is_allowed_log_change(XData, StateData, From) ->
-    case lists:keymember(<<"muc#roomconfig_enablelogging">>, 1, XData) of
-    false ->
-        true;
-    true ->
-        (allow == mod_muc_log:check_access_log(
-                    StateData#state.host_type,
-                    StateData#state.server_host, From))
-    end.
-
 
 -spec is_allowed_persistent_change([{binary(), [binary()]}], state(), jid:jid()) -> boolean().
 is_allowed_persistent_change(XData, StateData, From) ->
@@ -3289,103 +3291,90 @@ get_default_room_maxusers(RoomState) ->
     #{max_users := MaxUsers} = get_opt(RoomState, default_room),
     MaxUsers.
 
--spec get_config(ejabberd:lang(), state(), jid:jid())
-            -> {'result', [exml:element(), ...], state()}.
-get_config(Lang, StateData, From) ->
+-spec get_config(state(), jid:jid()) -> {'result', [exml:element(), ...], state()}.
+get_config(StateData, From) ->
     AccessPersistent = access_persistent(StateData),
     Config = StateData#state.config,
-    TitleTxt = service_translations:do(Lang, <<"Configuration of room ">>),
-    Title = <<TitleTxt/binary, (jid:to_binary(StateData#state.jid))/binary>>,
+    Title = <<"Configuration of room ", (jid:to_binary(StateData#state.jid))/binary>>,
     Fields =
     [stringxfield(<<"Room title">>,
                <<"muc#roomconfig_roomname">>,
-                Config#config.title, Lang),
+                Config#config.title),
      stringxfield(<<"Room description">>,
                <<"muc#roomconfig_roomdesc">>,
-                Config#config.description, Lang)
+                Config#config.description)
     ] ++
      case acl:match_rule(StateData#state.host_type, StateData#state.server_host,
                          AccessPersistent, From) of
         allow ->
             [boolxfield(<<"Make room persistent">>,
              <<"muc#roomconfig_persistentroom">>,
-              Config#config.persistent, Lang)];
+              Config#config.persistent)];
         _ -> []
      end ++ [
      boolxfield(<<"Make room public searchable">>,
              <<"muc#roomconfig_publicroom">>,
-              Config#config.public, Lang),
+              Config#config.public),
      boolxfield(<<"Make participants list public">>,
              <<"public_list">>,
-              Config#config.public_list, Lang),
+              Config#config.public_list),
      boolxfield(<<"Make room password protected">>,
              <<"muc#roomconfig_passwordprotectedroom">>,
-              Config#config.password_protected, Lang),
+              Config#config.password_protected),
      privatexfield(<<"Password">>,
             <<"muc#roomconfig_roomsecret">>,
             case Config#config.password_protected of
                 true -> Config#config.password;
                 false -> <<>>
-            end, Lang),
-     getmemberlist_field(Lang),
-     maxusers_field(Lang, StateData),
-     whois_field(Lang, Config),
+            end),
+     getmemberlist_field(),
+     maxusers_field(StateData),
+     whois_field(Config),
      boolxfield(<<"Make room members-only">>,
              <<"muc#roomconfig_membersonly">>,
-              Config#config.members_only, Lang),
+              Config#config.members_only),
      boolxfield(<<"Make room moderated">>,
              <<"muc#roomconfig_moderatedroom">>,
-              Config#config.moderated, Lang),
+              Config#config.moderated),
      boolxfield(<<"Default users as participants">>,
              <<"members_by_default">>,
-              Config#config.members_by_default, Lang),
+              Config#config.members_by_default),
      boolxfield(<<"Allow users to change the subject">>,
              <<"muc#roomconfig_changesubject">>,
-              Config#config.allow_change_subj, Lang),
+              Config#config.allow_change_subj),
      boolxfield(<<"Allow users to send private messages">>,
              <<"allow_private_messages">>,
-              Config#config.allow_private_messages, Lang),
+              Config#config.allow_private_messages),
      boolxfield(<<"Allow users to query other users">>,
              <<"allow_query_users">>,
-              Config#config.allow_query_users, Lang),
-     boolxfield(<<"Allow users to send invites">>,
+              Config#config.allow_query_users),
+     boolxfield(<<"Allow members to invite others">>,
              <<"muc#roomconfig_allowinvites">>,
-              Config#config.allow_user_invites, Lang),
+              Config#config.allow_user_invites),
      boolxfield(<<"Allow users to enter room with multiple sessions">>,
              <<"muc#roomconfig_allowmultisessions">>,
-              Config#config.allow_multiple_sessions, Lang),
+              Config#config.allow_multiple_sessions),
      boolxfield(<<"Allow visitors to send status text in presence updates">>,
              <<"muc#roomconfig_allowvisitorstatus">>,
-              Config#config.allow_visitor_status, Lang),
+              Config#config.allow_visitor_status),
      boolxfield(<<"Allow visitors to change nickname">>,
              <<"muc#roomconfig_allowvisitornickchange">>,
-              Config#config.allow_visitor_nickchange, Lang)
-    ] ++
-     case mod_muc_log:check_access_log(StateData#state.host_type,
-                                       StateData#state.server_host, From) of
-         allow ->
-             [boolxfield(
-                <<"Enable logging">>,
-                <<"muc#roomconfig_enablelogging">>,
-                Config#config.logging, Lang)];
-         _ -> []
-     end,
-    InstructionsTxt = service_translations:do(
-                        Lang, <<"You need an x:data capable client to configure room">>),
+              Config#config.allow_visitor_nickchange)
+    ],
+    InstructionsTxt = <<"You need an x:data capable client to configure room">>,
     {result, [#xmlel{name = <<"instructions">>, children = [#xmlcdata{content = InstructionsTxt}]},
               mongoose_data_forms:form(#{title => Title, ns => ?NS_MUC_CONFIG, fields => Fields})],
      StateData}.
 
--spec getmemberlist_field(Lang :: ejabberd:lang()) -> mongoose_data_forms:field().
-getmemberlist_field(Lang) ->
-    LabelTxt = service_translations:do(
-                 Lang, <<"Roles and affiliations that may retrieve member list">>),
+-spec getmemberlist_field() -> mongoose_data_forms:field().
+getmemberlist_field() ->
+    LabelTxt = <<"Roles and affiliations that may retrieve member list">>,
     Values = [<<"moderator">>, <<"participant">>, <<"visitor">>],
-    Options = [{service_translations:do(Lang, Opt), Opt} || Opt <- Values],
+    Options = [{Opt, Opt} || Opt <- Values],
     #{type => <<"list-multi">>, label => LabelTxt,
       var => <<"muc#roomconfig_getmemberlist">>, values => Values, options => Options}.
 
-maxusers_field(Lang, StateData) ->
+maxusers_field(StateData) ->
     ServiceMaxUsers = get_service_max_users(StateData),
     DefaultRoomMaxUsers = get_default_room_maxusers(StateData),
     {MaxUsersRoomInteger, MaxUsersRoomString} =
@@ -3394,10 +3383,10 @@ maxusers_field(Lang, StateData) ->
             {N, integer_to_binary(N)};
         _ -> {0, <<"none">>}
     end,
-    LabelTxt = service_translations:do(Lang, <<"Maximum Number of Occupants">>),
+    LabelTxt = <<"Maximum Number of Occupants">>,
     Options = if
                   is_integer(ServiceMaxUsers) -> [];
-                  true -> {service_translations:do(Lang, <<"No limit">>), <<"none">>}
+                  true -> {<<"No limit">>, <<"none">>}
               end ++
         [integer_to_binary(N) ||
             N <- lists:usort([ServiceMaxUsers, DefaultRoomMaxUsers, MaxUsersRoomInteger |
@@ -3405,14 +3394,13 @@ maxusers_field(Lang, StateData) ->
     #{type => <<"list-single">>, label => LabelTxt,
       var => <<"muc#roomconfig_maxusers">>, values => [MaxUsersRoomString], options => Options}.
 
--spec whois_field(Lang :: ejabberd:lang(), Config :: config()) -> mongoose_data_forms:field().
-whois_field(Lang, Config) ->
+-spec whois_field(Config :: config()) -> mongoose_data_forms:field().
+whois_field(Config) ->
     Value = if Config#config.anonymous -> <<"moderators">>;
                true -> <<"anyone">>
             end,
-    Options = [{service_translations:do(Lang, <<"moderators only">>), <<"moderators">>},
-               {service_translations:do(Lang, <<"anyone">>), <<"anyone">>}],
-    #{type => <<"list-single">>, label => service_translations:do(Lang, <<"moderators only">>),
+    Options = [{<<"moderators only">>, <<"moderators">>}, {<<"anyone">>, <<"anyone">>}],
+    #{type => <<"list-single">>, label => <<"moderators only">>,
       var => <<"muc#roomconfig_whois">>, values => [Value], options => Options}.
 
 -spec set_config([{binary(), [binary()]}], state()) -> any().
@@ -3420,40 +3408,23 @@ set_config(XData, StateData) ->
     case set_xoption(XData, StateData#state.config) of
         #config{} = Config ->
             Res = change_config(Config, StateData),
-            {result, _, NSD} = Res,
-            PrevLogging = (StateData#state.config)#config.logging,
-            NewLogging = Config#config.logging,
             PrevAnon = (StateData#state.config)#config.anonymous,
             NewAnon = Config#config.anonymous,
-            Type = notify_config_change_and_get_type(PrevLogging, NewLogging,
-                                                     PrevAnon, NewAnon, StateData),
-                    Users = [{U#user.jid, U#user.nick, U#user.role} ||
-                                {_, U} <- maps:to_list(StateData#state.users)],
-            add_to_log(Type, Users, NSD),
+            notify_config_change(PrevAnon, NewAnon, StateData),
             Res;
                 Err ->
             Err
     end.
 
--spec notify_config_change_and_get_type(PrevLogging :: boolean(), NewLogging :: boolean(),
-                                        PrevAnon :: boolean(), NewAnon :: boolean(),
-                                        StateData :: state()) ->
-    roomconfig_change_disabledlogging | roomconfig_change_enabledlogging
-    | roomconfig_change_nonanonymous | roomconfig_change_anonymous | roomconfig_change.
-notify_config_change_and_get_type(true, false, _, _, StateData) ->
-    send_config_update(logging_disabled, StateData),
-    roomconfig_change_disabledlogging;
-notify_config_change_and_get_type(false, true, _, _, StateData) ->
-    send_config_update(logging_enabled, StateData),
-    roomconfig_change_enabledlogging;
-notify_config_change_and_get_type(_, _, true, false, StateData) ->
+-spec notify_config_change(PrevAnon :: boolean(), NewAnon :: boolean(), StateData :: state()) -> ok.
+notify_config_change(true, false, StateData) ->
     send_config_update(nonanonymous, StateData),
-    roomconfig_change_nonanonymous;
-notify_config_change_and_get_type(_, _, false, true, StateData) ->
+    ok;
+notify_config_change(false, true, StateData) ->
     send_config_update(semianonymous, StateData),
-    roomconfig_change_anonymous;
-notify_config_change_and_get_type(_, _, _, _, _StateData) ->
-    roomconfig_change.
+    ok;
+notify_config_change(_, _, _StateData) ->
+    ok.
 
 -define(SET_BOOL_XOPT(Opt, Val),
     case Val of
@@ -3465,12 +3436,11 @@ notify_config_change_and_get_type(_, _, _, _, _StateData) ->
     end).
 
 -define(SET_NAT_XOPT(Opt, Val),
-    case catch binary_to_integer(Val) of
-        I when is_integer(I),
-               I > 0 ->
-        set_xoption(Opts, Config#config{Opt = I});
-        _ ->
-        {error, mongoose_xmpp_errors:bad_request()}
+    try binary_to_integer(Val) of
+        I when I > 0 -> set_xoption(Opts, Config#config{Opt = I});
+        _ -> {error, mongoose_xmpp_errors:bad_request()}
+    catch
+        _:_ -> {error, mongoose_xmpp_errors:bad_request()}
     end).
 
 -define(SET_XOPT(Opt, Val),
@@ -3536,10 +3506,14 @@ set_xoption([{<<"muc#roomconfig_getmemberlist">>, Val} | Opts], Config) ->
         [<<"none">>] ->
             ?SET_XOPT(maygetmemberlist, []);
         _ ->
-            ?SET_XOPT(maygetmemberlist, [binary_to_role(V) || V <- Val])
+            Roles = [binary_to_role(V) || V <- Val],
+            case lists:member(error, Roles) of
+                true ->
+                    {error, mongoose_xmpp_errors:bad_request()};
+                false ->
+                    ?SET_XOPT(maygetmemberlist, Roles)
+            end
     end;
-set_xoption([{<<"muc#roomconfig_enablelogging">>, [Val]} | Opts], Config) ->
-    ?SET_BOOL_XOPT(logging, Val);
 set_xoption([_ | _Opts], _Config) ->
     {error, mongoose_xmpp_errors:bad_request()}.
 
@@ -3621,8 +3595,6 @@ set_opts([{Opt, Val} | Opts], SD=#state{config = C = #config{}}) ->
             SD#state{config = C#config{password = Val}};
         anonymous ->
             SD#state{config = C#config{anonymous = Val}};
-        logging ->
-            SD#state{config = C#config{logging = Val}};
         max_users ->
             MaxUsers = min(Val, get_service_max_users(SD)),
             SD#state{config = C#config{max_users = MaxUsers}};
@@ -3666,7 +3638,6 @@ make_opts(StateData) ->
      ?MAKE_CONFIG_OPT(password_protected),
      ?MAKE_CONFIG_OPT(password),
      ?MAKE_CONFIG_OPT(anonymous),
-     ?MAKE_CONFIG_OPT(logging),
      ?MAKE_CONFIG_OPT(max_users),
      ?MAKE_CONFIG_OPT(maygetmemberlist),
      {affiliations, maps:to_list(StateData#state.affiliations)},
@@ -3706,14 +3677,16 @@ remove_each_occupant_from_room(DestroyEl, StateData) ->
 -spec send_to_occupants(exml:element(), state()) -> any().
 send_to_occupants(Packet, StateData=#state{jid=RoomJID}) ->
     F = fun(User=#user{jid=UserJID}) ->
-        ejabberd_router:route(occupant_jid(User, RoomJID), UserJID, Packet)
+        mongoose_router:route(
+            mongoose_acc:new(occupant_jid(User, RoomJID), UserJID, Packet, ?LOCATION))
         end,
     foreach_user(F, StateData).
 
 -spec send_to_all_users(exml:element(), state()) -> any().
 send_to_all_users(Packet, StateData=#state{jid=RoomJID}) ->
     F = fun(#user{jid = UserJID}) ->
-          ejabberd_router:route(RoomJID, UserJID, Packet)
+          mongoose_router:route(
+              mongoose_acc:new(RoomJID, UserJID, Packet, ?LOCATION))
       end,
     foreach_user(F, StateData).
 
@@ -3756,7 +3729,7 @@ process_iq_disco_info(From, get, Lang, StateData) ->
     IdentityXML = mongoose_disco:identities_to_xml([identity(get_title(StateData))]),
     FeatureXML =  mongoose_disco:get_muc_features(HostType, From, RoomJID, <<>>, Lang,
                                                   room_features(Config)),
-    InfoXML = iq_disco_info_extras(Lang, StateData),
+    InfoXML = iq_disco_info_extras(StateData),
     {result, IdentityXML ++ FeatureXML ++ InfoXML, StateData}.
 
 identity(Name) ->
@@ -3781,25 +3754,24 @@ room_features(Config) ->
      config_opt_to_feature((Config#config.password_protected),
                            <<"muc_passwordprotected">>, <<"muc_unsecured">>)].
 
--spec iq_disco_info_extras(ejabberd:lang(), state()) -> [exml:element()].
-iq_disco_info_extras(Lang, StateData) ->
+-spec iq_disco_info_extras(state()) -> [exml:element()].
+iq_disco_info_extras(StateData) ->
     Len = integer_to_binary(maps:size(StateData#state.users)),
     Description = (StateData#state.config)#config.description,
-    Fields = [info_field(<<"Room description">>, <<"muc#roominfo_description">>, Description, Lang),
-              info_field(<<"Number of occupants">>, <<"muc#roominfo_occupants">>, Len, Lang)],
+    Fields = [info_field(<<"Room description">>, <<"muc#roominfo_description">>, Description),
+              info_field(<<"Number of occupants">>, <<"muc#roominfo_occupants">>, Len)],
     Info = #{xmlns => <<"http://jabber.org/protocol/muc#roominfo">>, fields => Fields},
     mongoose_disco:info_list_to_xml([Info]).
 
--spec info_field(binary(), binary(), binary(), ejabberd:lang()) -> mongoose_disco:info_field().
-info_field(Label, Var, Value, Lang) ->
-    #{label => service_translations:do(Lang, Label), var => Var, values => [Value]}.
+-spec info_field(binary(), binary(), binary()) -> mongoose_disco:info_field().
+info_field(Label, Var, Value) ->
+    #{label => Label, var => Var, values => [Value]}.
 
--spec process_iq_disco_items(jid:jid(), 'get' | 'set', ejabberd:lang(),
-                            state()) -> {'error', exml:element()}
-                                      | {'result', [exml:element()], state()}.
-process_iq_disco_items(_From, set, _Lang, _StateData) ->
+-spec process_iq_disco_items(jid:jid(), 'get' | 'set', state()) ->
+    {'error', exml:element()} | {'result', [exml:element()], state()}.
+process_iq_disco_items(_From, set, _StateData) ->
     {error, mongoose_xmpp_errors:not_allowed()};
-process_iq_disco_items(From, get, _Lang, StateData) ->
+process_iq_disco_items(From, get, StateData) ->
     case (StateData#state.config)#config.public_list of
     true ->
         {result, get_mucroom_disco_items(StateData), StateData};
@@ -3839,13 +3811,13 @@ get_roomdesc_reply(JID, StateData, Tail) ->
     end.
 
 
--spec get_roomdesc_tail(state(), ejabberd:lang()) -> binary().
-get_roomdesc_tail(StateData, Lang) ->
+-spec get_roomdesc_tail(state()) -> binary().
+get_roomdesc_tail(StateData) ->
     Desc = case (StateData#state.config)#config.public of
                true ->
                    <<>>;
                _ ->
-                   service_translations:do(Lang, <<"private, ">>)
+                   <<"private, ">>
            end,
     Count = count_users(StateData),
     CountBin = integer_to_binary(Count),
@@ -3868,21 +3840,20 @@ disco_item(User=#user{nick=Nick}, RoomJID) ->
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% Handle voice request or approval (XEP-0045 7.13, 8.6)
--spec check_voice_approval(From :: jid:jid(), El :: exml:element(),
-        Lang :: ejabberd:lang(), StateData :: state()
+-spec check_voice_approval(From :: jid:jid(), El :: exml:element(), StateData :: state()
         ) -> {form, BRole :: binary()}
            | {role, BRole :: binary(), RoomNick :: mod_muc:nick()}
            | {error, any()}
            | ok.
-check_voice_approval(From, XEl, Lang, StateData) ->
+check_voice_approval(From, XEl, StateData) ->
     case mongoose_data_forms:find_and_parse_form(XEl) of
         #{type := <<"submit">>, kvs := #{<<"muc#role">> := [BRole]} = KVs} ->
             case {get_role(From, StateData) =:= moderator,
                   maps:find(<<"muc#request_allow">>, KVs),
                   maps:find(<<"muc#roomnick">>, KVs)} of
                 {_, error, error} ->
-                    case catch binary_to_role(BRole) of
-                        {'EXIT', _} -> {error, mongoose_xmpp_errors:bad_request()};
+                    case binary_to_role(BRole) of
+                        error -> {error, mongoose_xmpp_errors:bad_request()};
                         _ -> {form, BRole}
                     end;
                 {false, _, _} ->
@@ -3895,32 +3866,30 @@ check_voice_approval(From, XEl, Lang, StateData) ->
                     ok
             end;
         {error, Msg} ->
-            {error, mongoose_xmpp_errors:bad_request(Lang, Msg)};
+            {error, mongoose_xmpp_errors:bad_request(Msg)};
         _ ->
-            {error, mongoose_xmpp_errors:bad_request(Lang, <<"Invalid form">>)}
+            {error, mongoose_xmpp_errors:bad_request(<<"Invalid form">>)}
     end.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% Invitation support
 
--spec check_invitation(jid:simple_jid() | jid:jid(),
-        [exml:child()], ejabberd:lang(), state())
-            -> {'error', _} | {'ok', [jid:jid()]}.
-check_invitation(FromJID, Els, Lang, StateData) ->
+-spec check_invitation(jid:simple_jid() | jid:jid(), [exml:child()], state())
+    -> {'error', _} | {'ok', [jid:jid()]}.
+check_invitation(FromJID, Els, StateData) ->
     try
-        unsafe_check_invitation(FromJID, Els, Lang, StateData)
+        unsafe_check_invitation(FromJID, Els, StateData)
     catch throw:{error, Reason} -> {error, Reason}
     end.
 
 
--spec unsafe_check_invitation(jid:jid(), [exml:child()],
-                              ejabberd:lang(), state()) -> {ok, [jid:jid()]}.
-unsafe_check_invitation(FromJID, Els, Lang,
+-spec unsafe_check_invitation(jid:jid(), [exml:child()], state()) -> {ok, [jid:jid()]}.
+unsafe_check_invitation(FromJID, Els,
                         StateData=#state{host=Host, server_host=ServerHost, jid=RoomJID}) ->
-    FAffiliation = get_affiliation(FromJID, StateData),
-    CanInvite = (StateData#state.config)#config.allow_user_invites
-                orelse (FAffiliation == admin)
-                orelse (FAffiliation == owner),
+    FRole = get_role(FromJID, StateData),
+    CanInvite = (FRole == moderator)
+                orelse (lists:member(FRole, [participant, visitor])
+                        andalso (StateData#state.config)#config.allow_user_invites),
     case CanInvite of
         false ->
             throw({error, mongoose_xmpp_errors:forbidden()});
@@ -3930,18 +3899,18 @@ unsafe_check_invitation(FromJID, Els, Lang,
             JIDs = lists:map(fun decode_destination_jid/1, InviteEls),
             lists:foreach(
               fun(InviteEl) ->
-                      {JID, Reason, Msg} = create_invite(FromJID, InviteEl, Lang, StateData),
+                      {JID, Reason, Msg} = create_invite(FromJID, InviteEl, StateData),
                       mongoose_hooks:invitation_sent(Host, ServerHost, RoomJID,
                                                      FromJID, JID, Reason),
-                      ejabberd_router:route(StateData#state.jid, JID, Msg)
+                      mongoose_router:route(
+                          mongoose_acc:new(StateData#state.jid, JID, Msg, ?LOCATION))
               end, InviteEls),
             {ok, JIDs}
     end.
 
--spec create_invite(FromJID ::jid:jid(), InviteEl :: exml:element(),
-                    Lang :: ejabberd:lang(), StateData :: state()) ->
+-spec create_invite(FromJID ::jid:jid(), InviteEl :: exml:element(), StateData :: state()) ->
     {JID ::jid:jid(), Reason :: binary(), Msg :: exml:element()}.
-create_invite(FromJID, InviteEl, Lang, StateData) ->
+create_invite(FromJID, InviteEl, StateData) ->
     JID = decode_destination_jid(InviteEl),
     %% Create an invitation message and send it to the user.
     Reason = decode_reason(InviteEl),
@@ -3958,7 +3927,7 @@ create_invite(FromJID, InviteEl, Lang, StateData) ->
                      attrs = #{<<"from">> => jid:to_binary(FromJID)},
                      children = [ReasonEl] ++ ContinueEl},
     PasswdEl = create_password_elem(StateData),
-    BodyEl = invite_body_elem(FromJID, Reason, Lang, StateData),
+    BodyEl = invite_body_elem(FromJID, Reason, StateData),
     Msg = create_invite_message_elem(
             OutInviteEl, BodyEl, PasswdEl, Reason),
     {JID, Reason, Msg}.
@@ -4008,17 +3977,16 @@ create_password_elem(#state{config=#config{password_protected=IsProtected,
     end.
 
 
--spec invite_body_elem(jid:jid(), binary(), ejabberd:lang(), state()
-                      ) -> exml:element().
-invite_body_elem(FromJID, Reason, Lang, StateData) ->
-    Text = invite_body_text(FromJID, Reason, Lang, StateData),
+-spec invite_body_elem(jid:jid(), binary(), state()) -> exml:element().
+invite_body_elem(FromJID, Reason, StateData) ->
+    Text = invite_body_text(FromJID, Reason, StateData),
     #xmlel{
         name = <<"body">>,
         children = [#xmlcdata{content = Text}]}.
 
 
--spec invite_body_text(jid:jid(), binary(), ejabberd:lang(), state()) -> binary().
-invite_body_text(FromJID, Reason, Lang,
+-spec invite_body_text(jid:jid(), binary(), state()) -> binary().
+invite_body_text(FromJID, Reason,
         #state{
             jid=RoomJID,
             config=#config{
@@ -4026,12 +3994,10 @@ invite_body_text(FromJID, Reason, Lang,
                 password=Password}}) ->
     BFromJID = jid:to_binary(FromJID),
     BRoomJID = jid:to_binary(RoomJID),
-    ITranslate = service_translations:do(Lang, <<" invites you to the room ">>),
-    IMessage = <<BFromJID/binary, ITranslate/binary, BRoomJID/binary>>,
+    IMessage = <<BFromJID/binary, " invites you to the room ", BRoomJID/binary>>,
     BPassword = case IsProtected of
         true ->
-            PTranslate = service_translations:do(Lang, <<"the password is">>),
-            <<", ", PTranslate/binary, " '", Password/binary, "'">>;
+            <<", the password is '", Password/binary, "'">>;
         _ ->
             <<>>
         end,
@@ -4060,14 +4026,15 @@ create_invite_message_elem(InviteEl, BodyEl, PasswdEl, Reason)
 %% @doc Handle a message sent to the room by a non-participant.
 %% If it is a decline, send to the inviter.
 %% Otherwise, an error message is sent to the sender.
--spec handle_roommessage_from_nonparticipant(exml:element(), ejabberd:lang(),
-                    state(), jid:simple_jid() | jid:jid()) -> mongoose_acc:t().
-handle_roommessage_from_nonparticipant(Packet, Lang, StateData, From) ->
-    case catch check_decline_invitation(Packet) of
-        {true, DeclineData} ->
-            send_decline_invitation(DeclineData, StateData#state.jid, From);
-        _ ->
-            send_error_only_occupants(<<"messages">>, Packet, Lang, StateData#state.jid, From)
+-spec handle_roommessage_from_nonparticipant(exml:element(), state(),
+    jid:simple_jid() | jid:jid()) -> mongoose_acc:t().
+handle_roommessage_from_nonparticipant(Packet, StateData, From) ->
+    try check_decline_invitation(Packet) of
+        DeclineData ->
+            send_decline_invitation(DeclineData, StateData#state.jid, From)
+    catch
+        _:_ ->
+            send_error_only_occupants(<<"messages">>, Packet, StateData#state.jid, From)
     end.
 
 
@@ -4075,7 +4042,7 @@ handle_roommessage_from_nonparticipant(Packet, Lang, StateData, From) ->
 %% packet. This function must be catched, because it crashes when the packet
 %% is not a decline message.
 -spec check_decline_invitation(exml:element()) ->
-    {true, {exml:element(), exml:element(), exml:element(), 'error' | jid:jid()}}.
+    {exml:element(), exml:element(), exml:element(), 'error' | jid:jid()}.
 check_decline_invitation(Packet) ->
     #xmlel{name = <<"message">>} = Packet,
 
@@ -4085,7 +4052,7 @@ check_decline_invitation(Packet) ->
     DEl = exml_query:subelement(XEl, <<"decline">>),
     ToString = exml_query:attr(DEl, <<"to">>),
     ToJID = jid:from_binary(ToString),
-    {true, {Packet, XEl, DEl, ToJID}}.
+    {Packet, XEl, DEl, ToJID}.
 
 
 %% @doc Send the decline to the inviter user.
@@ -4100,38 +4067,16 @@ send_decline_invitation({Packet, XEl, DEl, ToJID}, RoomJID, FromJID) ->
     DEl2 = #xmlel{name = <<"decline">>, attrs = DAttrs3, children = DEls},
     XEl2 = jlib:replace_subelement(XEl, DEl2),
     Packet2 = jlib:replace_subelement(Packet, XEl2),
-    ejabberd_router:route(RoomJID, ToJID, Packet2).
+    mongoose_router:route(mongoose_acc:new(RoomJID, ToJID, Packet2, ?LOCATION)).
 
 -spec send_error_only_occupants(binary(), exml:element(),
-                                binary() | nonempty_string(),
                                 jid:jid(), jid:jid()) -> mongoose_acc:t().
-send_error_only_occupants(What, Packet, Lang, RoomJID, From)
+send_error_only_occupants(What, Packet, RoomJID, From)
   when is_binary(What) ->
     ErrText = <<"Only occupants are allowed to send ",
                 What/bytes, " to the conference">>,
-    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_acceptable(Lang, ErrText)),
-    ejabberd_router:route(RoomJID, From, Err).
-
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-% Logging
-
--spec add_to_log(atom(), any(), state()) -> 'ok'.
-add_to_log(Type, Data, StateData)
-  when Type == roomconfig_change_disabledlogging ->
-    %% When logging is disabled, the config change message must be logged:
-    mod_muc_log:add_to_log(
-      StateData#state.server_host, roomconfig_change, Data,
-      jid:to_binary(StateData#state.jid), make_opts(StateData));
-add_to_log(Type, Data, StateData) ->
-    case (StateData#state.config)#config.logging of
-    true ->
-        mod_muc_log:add_to_log(
-          StateData#state.server_host, Type, Data,
-          jid:to_binary(StateData#state.jid), make_opts(StateData));
-    false ->
-        ok
-    end.
+    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_acceptable(ErrText)),
+    mongoose_router:route(mongoose_acc:new(RoomJID, From, Err, ?LOCATION)).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% Users number checking
@@ -4142,9 +4087,10 @@ tab_add_online_user(JID, StateData) ->
     US = {LUser, LServer},
     Room = StateData#state.room,
     Host = StateData#state.host,
-    catch ets:insert(
-        muc_online_users,
-        #muc_online_users{us = US, room = Room, host = Host}).
+    try ets:insert(
+           muc_online_users,
+           #muc_online_users{us = US, room = Room, host = Host})
+    catch _:_ -> ok end.
 
 
 -spec tab_remove_online_user(jid:simple_jid() | jid:jid(), state()) -> any().
@@ -4153,22 +4099,24 @@ tab_remove_online_user(JID, StateData) ->
     US = {LUser, LServer},
     Room = StateData#state.room,
     Host = StateData#state.host,
-    catch ets:delete_object(
-        muc_online_users,
-        #muc_online_users{us = US, room = Room, host = Host}).
+    try ets:delete_object(
+           muc_online_users,
+           #muc_online_users{us = US, room = Room, host = Host})
+    catch _:_ -> ok end.
 
 
 -spec tab_count_user(jid:jid()) -> non_neg_integer().
 tab_count_user(JID) ->
     {LUser, LServer, _} = jid:to_lower(JID),
     US = {LUser, LServer},
-    case catch ets:select(
-         muc_online_users,
-         [{#muc_online_users{us = US, _ = '_'}, [], [[]]}]) of
-    Res when is_list(Res) ->
-        length(Res);
-    _ ->
-        0
+    try ets:select(
+           muc_online_users,
+           [{#muc_online_users{us = US, _ = '_'}, [], [[]]}]) of
+        Res ->
+            length(Res)
+    catch
+        _:_ ->
+            0
     end.
 
 element_size(El) ->
@@ -4179,7 +4127,8 @@ element_size(El) ->
 
 -spec route_message(routed_message(), state()) -> state().
 route_message(#routed_message{allowed = true, type = <<"groupchat">>,
-                              from = From, packet = Packet, lang = Lang}, StateData) ->
+                              from = From, packet = Packet} = RMess,
+              StateData) ->
     Activity = get_user_activity(From, StateData),
     Now = os:system_time(microsecond),
     MinMessageInterval = trunc(get_opt(StateData, min_message_interval) * 1000000),
@@ -4190,8 +4139,8 @@ route_message(#routed_message{allowed = true, type = <<"groupchat">>,
           MessageShaperInterval} of
         {true, _, _} ->
             ErrText = <<"Traffic rate limit is exceeded">>,
-            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:resource_constraint(Lang, ErrText)),
-            ejabberd_router:route(StateData#state.jid, From, Err),
+            Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:resource_constraint(ErrText)),
+            mongoose_router:route(mongoose_acc:new(StateData#state.jid, From, Err, ?LOCATION)),
             StateData;
         {false, true, 0} ->
             {RoomShaper, RoomShaperInterval} = mongoose_shaper:update(StateData#state.room_shaper, Size),
@@ -4204,7 +4153,7 @@ route_message(#routed_message{allowed = true, type = <<"groupchat">>,
                     StateData1 = store_user_activity(From, NewActivity, StateData),
                     StateData2 = StateData1#state{room_shaper = RoomShaper},
                     {next_state, normal_state, StateData3, _} =
-                    process_groupchat_message(From, Packet, StateData2),
+                    process_groupchat_message(From, RMess, StateData2),
                     StateData3;
                 _ ->
                     StateData1 = schedule_queue_processing_when_empty(
@@ -4212,7 +4161,7 @@ route_message(#routed_message{allowed = true, type = <<"groupchat">>,
                     NewActivity = Activity#activity{
                                     message_time = Now,
                                     message_shaper = MessageShaper,
-                                    message = Packet},
+                                    message = RMess},
                     RoomQueue = queue:in({message, From}, StateData#state.room_queue),
                     StateData2 = store_user_activity(From, NewActivity, StateData1),
                     StateData2#state{room_queue = RoomQueue}
@@ -4222,54 +4171,49 @@ route_message(#routed_message{allowed = true, type = <<"groupchat">>,
             Interval = lists:max([MessageInterval, MessageShaperInterval]),
             erlang:send_after(Interval, self(), {process_user_message, From}),
             NewActivity = Activity#activity{
-                            message = Packet,
+                            message = RMess,
                             message_shaper = MessageShaper},
             store_user_activity(From, NewActivity, StateData)
     end;
 route_message(#routed_message{allowed = true, type = <<"error">>, from = From,
-    packet = Packet, lang = Lang}, StateData) ->
+    packet = Packet}, StateData) ->
     case is_user_online(From, StateData) of
         true ->
             ErrorText
             = <<"This participant is kicked from the room because he sent an error message">>,
-            expulse_participant(Packet, From, StateData, service_translations:do(Lang, ErrorText));
+            expulse_participant(Packet, From, StateData, ErrorText);
         _ ->
             StateData
     end;
-route_message(#routed_message{allowed = true, type = <<"chat">>, from = From, packet = Packet,
-    lang = Lang}, StateData) ->
+route_message(#routed_message{allowed = true, type = <<"chat">>, from = From, packet = Packet},
+    StateData) ->
     ErrText = <<"It is not allowed to send private messages to the conference">>,
     Err = jlib:make_error_reply(
-        Packet, mongoose_xmpp_errors:not_acceptable(Lang, ErrText)),
-    ejabberd_router:route(
-        StateData#state.jid,
-        From, Err),
+        Packet, mongoose_xmpp_errors:not_acceptable(ErrText)),
+    mongoose_router:route(mongoose_acc:new(StateData#state.jid, From, Err, ?LOCATION)),
     StateData;
 route_message(#routed_message{allowed = true, type = Type, from = From,
-                              packet = #xmlel{name = <<"message">>,
-                                              children = Els} = Packet, lang = Lang},
+                              packet = #xmlel{name = <<"message">>, children = Els} = Packet},
               StateData) when (Type == <<>> orelse Type == <<"normal">>) ->
 
     case exml_query:path(Packet, [{element, <<"x">>}, {element, <<"invite">>}], <<>>) of
         <<>> ->
-            AppType = check_voice_approval(From, Packet, Lang, StateData),
-            route_voice_approval(AppType, From, Packet, Lang, StateData);
+            AppType = check_voice_approval(From, Packet, StateData),
+            route_voice_approval(AppType, From, Packet, StateData);
         _ ->
-            InType = check_invitation(From, Els, Lang, StateData),
-            route_invitation(InType, From, Packet, Lang, StateData)
+            InType = check_invitation(From, Els, StateData),
+            route_invitation(InType, From, Packet, StateData)
     end;
-route_message(#routed_message{allowed = true, from = From, packet = Packet,
-                              lang = Lang}, StateData) ->
+route_message(#routed_message{allowed = true, from = From, packet = Packet}, StateData) ->
     ErrText = <<"Improper message type">>,
-    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_acceptable(Lang, ErrText)),
-    ejabberd_router:route(StateData#state.jid,
-                          From, Err),
+    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_acceptable(ErrText)),
+    mongoose_router:route(
+        mongoose_acc:new(StateData#state.jid, From, Err, ?LOCATION)),
     StateData;
 route_message(#routed_message{type = <<"error">>}, StateData) ->
     StateData;
-route_message(#routed_message{from = From, packet = Packet, lang = Lang},
-              StateData) ->
-    handle_roommessage_from_nonparticipant(Packet, Lang, StateData, From),
+route_message(#routed_message{from = From, packet = Packet}, StateData) ->
+    handle_roommessage_from_nonparticipant(Packet, StateData, From),
     StateData.
 
 -spec schedule_queue_processing_when_empty(RoomQueueEmpty :: boolean(),
@@ -4286,56 +4230,65 @@ schedule_queue_processing_when_empty(_RoomQueueEmpty, _RoomShaper,
 -spec route_error(mod_muc:nick(), jid:jid(), exml:element(), state()) -> state().
 route_error(Nick, From, Error, StateData) ->
     %% TODO: s/Nick/<<>>/
-    ejabberd_router:route(jid:replace_resource(StateData#state.jid, Nick),
-                          From, Error),
+    mongoose_router:route(
+        mongoose_acc:new(jid:replace_resource(StateData#state.jid, Nick),
+                          From, Error, ?LOCATION)),
     StateData.
 
 
 -spec route_voice_approval('ok' | {'error', exml:element()} | {'form', binary()}
-        | {'role', binary(), binary()}, jid:jid(), exml:element(),
-        ejabberd:lang(), state()) -> state().
-route_voice_approval({error, ErrType}, From, Packet, _Lang, StateData) ->
-    ejabberd_router:route(StateData#state.jid, From,
-                          jlib:make_error_reply(Packet, ErrType)),
+        | {'role', binary(), binary()}, jid:jid(), exml:element(), state()) -> state().
+route_voice_approval({error, ErrType}, From, Packet, StateData) ->
+    mongoose_router:route(
+        mongoose_acc:new(StateData#state.jid, From,
+                          jlib:make_error_reply(Packet, ErrType), ?LOCATION)),
     StateData;
-route_voice_approval({form, RoleName}, From, _Packet, _Lang, StateData) ->
+route_voice_approval({form, RoleName}, From, _Packet, StateData) ->
     {Nick, _} = get_participant_data(From, StateData),
     ApprovalForm = make_voice_approval_form(From, Nick, RoleName),
     F = fun({_, Info}) ->
-                ejabberd_router:route(StateData#state.jid, Info#user.jid,
-                                      ApprovalForm)
+                mongoose_router:route(
+                    mongoose_acc:new(StateData#state.jid,
+                                        Info#user.jid,
+                                        ApprovalForm,
+                                        ?LOCATION))
         end,
     lists:foreach(F, search_role(moderator, StateData)),
     StateData;
-route_voice_approval({role, BRole, Nick}, From, Packet, Lang, StateData) ->
+route_voice_approval({role, BRole, Nick}, From, Packet, StateData) ->
     Items = [#xmlel{name = <<"item">>,
                     attrs = #{<<"role">> => BRole,
                               <<"nick">> => Nick}}],
-    case process_admin_items_set(From, Items, Lang, StateData) of
+    case process_admin_items_set(From, Items, StateData) of
         {result, _Res, SD1} -> SD1;
         {error, Error} ->
-            ejabberd_router:route(StateData#state.jid, From,
-                                  jlib:make_error_reply(Packet, Error)),
+            mongoose_router:route(
+                mongoose_acc:new(StateData#state.jid,
+                                    From,
+                                    jlib:make_error_reply(Packet, Error),
+                                    ?LOCATION)),
             StateData
     end;
-route_voice_approval(_Type, From, Packet, _Lang, StateData) ->
-    ejabberd_router:route(StateData#state.jid, From,
-                          jlib:make_error_reply(Packet, mongoose_xmpp_errors:bad_request())),
+route_voice_approval(_Type, From, Packet, StateData) ->
+    mongoose_router:route(
+        mongoose_acc:new(StateData#state.jid,
+                            From,
+                            jlib:make_error_reply(Packet, mongoose_xmpp_errors:bad_request()),
+                            ?LOCATION)),
     StateData.
 
 
 -spec route_invitation(InvitationsOrError,
-                       From, Packet, Lang, state()) -> state() when
+                       From, Packet, state()) -> state() when
       InvitationsOrError :: {'error', exml:cdata() | exml:element()}
                           | {'ok', [jid:jid()]},
       From :: jid:simple_jid() | jid:jid(),
-      Packet :: exml:element(),
-      Lang :: ejabberd:lang().
-route_invitation({error, Error}, From, Packet, _Lang, StateData) ->
+      Packet :: exml:element().
+route_invitation({error, Error}, From, Packet, StateData) ->
     Err = jlib:make_error_reply(Packet, Error),
-    ejabberd_router:route(StateData#state.jid, From, Err),
+    mongoose_router:route(mongoose_acc:new(StateData#state.jid, From, Err, ?LOCATION)),
     StateData;
-route_invitation({ok, IJIDs}, _From, _Packet, _Lang,
+route_invitation({ok, IJIDs}, _From, _Packet,
                  #state{ config = #config{ members_only = true } } = StateData0) ->
     lists:foldl(
       fun(IJID, StateData) ->
@@ -4348,7 +4301,7 @@ route_invitation({ok, IJIDs}, _From, _Packet, _Lang,
                       StateData
               end
       end, StateData0, IJIDs);
-route_invitation({ok, _IJIDs}, _From, _Packet, _Lang, StateData0) ->
+route_invitation({ok, _IJIDs}, _From, _Packet, StateData0) ->
     StateData0.
 
 -spec store_room_if_persistent(state()) -> any().
@@ -4362,21 +4315,21 @@ store_room_if_persistent(_SD) ->
 route_iq(_Acc, #routed_iq{iq = #iq{type = Type}}, StateData)
   when Type == error; Type == result ->
     {ok, StateData};
-route_iq(Acc, #routed_iq{iq = #iq{type = Type, xmlns = ?NS_MUC_ADMIN, lang = Lang,
-    sub_el = SubEl}, from = From} = Routed, StateData) ->
-    Res = process_iq_admin(From, Type, Lang, SubEl, StateData),
+route_iq(Acc, #routed_iq{iq = #iq{type = Type, xmlns = ?NS_MUC_ADMIN, sub_el = SubEl},
+    from = From} = Routed, StateData) ->
+    Res = process_iq_admin(From, Type, SubEl, StateData),
     do_route_iq(Acc, Res, Routed, StateData);
-route_iq(Acc, #routed_iq{iq = #iq{type = Type, xmlns = ?NS_MUC_OWNER, lang = Lang,
-    sub_el = SubEl}, from = From} = Routed, StateData) ->
-    Res = process_iq_owner(From, Type, Lang, SubEl, StateData, normal_state),
+route_iq(Acc, #routed_iq{iq = #iq{type = Type, xmlns = ?NS_MUC_OWNER, sub_el = SubEl},
+    from = From} = Routed, StateData) ->
+    Res = process_iq_owner(From, Type, SubEl, StateData, normal_state),
     do_route_iq(Acc, Res, Routed, StateData);
 route_iq(Acc, #routed_iq{iq = #iq{type = Type, xmlns = ?NS_DISCO_INFO, lang = Lang},
     from = From} = Routed, StateData) ->
     Res = process_iq_disco_info(From, Type, Lang, StateData),
     do_route_iq(Acc, Res, Routed, StateData);
-route_iq(Acc, #routed_iq{iq = #iq{type = Type, xmlns = ?NS_DISCO_ITEMS, lang = Lang},
-    from = From} = Routed, StateData) ->
-    Res = process_iq_disco_items(From, Type, Lang, StateData),
+route_iq(Acc, #routed_iq{iq = #iq{type = Type, xmlns = ?NS_DISCO_ITEMS}, from = From} = Routed,
+    StateData) ->
+    Res = process_iq_disco_items(From, Type, StateData),
     do_route_iq(Acc, Res, Routed, StateData);
 route_iq(Acc, #routed_iq{iq = IQ = #iq{}, packet = Packet, from = From},
          #state{host = Host, host_type = HostType, jid = RoomJID} = StateData) ->
@@ -4385,17 +4338,18 @@ route_iq(Acc, #routed_iq{iq = IQ = #iq{}, packet = Packet, from = From},
         {Acc1, error} ->
             ?LOG_WARNING(#{what => muc_process_iq_failed, acc => Acc, server => Host,
                            host_type => HostType, room_jid => RoomJID}),
-            E = mongoose_xmpp_errors:feature_not_implemented(
-                  <<"en">>, <<"From mod_muc_room">>),
+            E = mongoose_xmpp_errors:feature_not_implemented(<<"From mod_muc_room">>),
             {Acc2, Err} = jlib:make_error_reply(Acc1, Packet, E),
-            ejabberd_router:route(RoomJID, From, Acc2, Err);
+            mongoose_router:route(
+                mongoose_acc:update(RoomJID, From, Err, Acc2));
         _ -> ok
     end,
     {ok, StateData};
 route_iq(Acc, #routed_iq{packet = Packet, from = From}, StateData) ->
     {Acc1, Err} = jlib:make_error_reply(
         Acc, Packet, mongoose_xmpp_errors:feature_not_implemented()),
-    ejabberd_router:route(StateData#state.jid, From, Acc1, Err),
+    mongoose_router:route(
+        mongoose_acc:update(StateData#state.jid, From, Err, Acc1)),
     {ok, StateData}.
 
 
@@ -4421,35 +4375,33 @@ do_route_iq(Acc, Res1, #routed_iq{iq = #iq{xmlns = XMLNS, sub_el = SubEl} = IQ,
              {ok, StateData}
             }
     end,
-    ejabberd_router:route(StateData#state.jid, From, Acc,
-        jlib:iq_to_xml(IQRes)),
+    mongoose_router:route(
+        mongoose_acc:update(StateData#state.jid, From, jlib:iq_to_xml(IQRes), Acc)),
     RoutingResult.
 
 
 -spec route_nick_message(routed_nick_message(), state()) -> state().
 route_nick_message(#routed_nick_message{decide = {expulse_sender, _Reason},
-    packet = Packet, lang = Lang, from = From}, StateData) ->
-    ErrorText = <<"This participant is kicked from the room because he",
-                  "sent an error message to another participant">>,
+    packet = Packet, from = From}, StateData) ->
+    ErrorText = <<"This participant is kicked from the room because he"
+                  " sent an error message to another participant">>,
     ?LOG_DEBUG(ls(#{what => muc_expulse_sender, text => ErrorText,
                     user => From#jid.luser, exml_packet => Packet}, StateData)),
-    expulse_participant(Packet, From, StateData, service_translations:do(Lang, ErrorText));
+    expulse_participant(Packet, From, StateData, ErrorText);
 route_nick_message(#routed_nick_message{decide = forget_message}, StateData) ->
     StateData;
 route_nick_message(#routed_nick_message{decide = continue_delivery, allow_pm = true,
-    online = true, packet = Packet, from = From, type = <<"groupchat">>,
-    lang = Lang, nick = ToNick}, StateData) ->
+    online = true, packet = Packet, from = From, type = <<"groupchat">>, nick = ToNick}, StateData) ->
     ErrText = <<"It is not allowed to send private messages of type groupchat">>,
     Err = jlib:make_error_reply(
-        Packet, mongoose_xmpp_errors:bad_request(Lang, ErrText)),
+        Packet, mongoose_xmpp_errors:bad_request(ErrText)),
     route_error(ToNick, From, Err, StateData),
     StateData;
 route_nick_message(#routed_nick_message{decide = continue_delivery, allow_pm = true,
-    online = true, packet = Packet, from = From,
-    lang = Lang, nick = ToNick, jid = false}, StateData) ->
+    online = true, packet = Packet, from = From, nick = ToNick, jid = false}, StateData) ->
     ErrText = <<"Recipient is not in the conference room">>,
     Err = jlib:make_error_reply(
-        Packet, mongoose_xmpp_errors:item_not_found(Lang, ErrText)),
+        Packet, mongoose_xmpp_errors:item_not_found(ErrText)),
     route_error(ToNick, From, Err, StateData),
     StateData;
 route_nick_message(#routed_nick_message{decide = continue_delivery, allow_pm = true,
@@ -4457,23 +4409,25 @@ route_nick_message(#routed_nick_message{decide = continue_delivery, allow_pm = t
     Packet1 = maybe_add_x_element(Packet),
     {ok, #user{nick = FromNick}} = maps:find(jid:to_lower(From),
         StateData#state.users),
-    ejabberd_router:route(
-        jid:replace_resource(StateData#state.jid, FromNick), ToJID, Packet1),
+    mongoose_router:route(
+        mongoose_acc:new(
+            jid:replace_resource(StateData#state.jid, FromNick),
+            ToJID,
+            Packet1,
+            ?LOCATION)),
     StateData;
 route_nick_message(#routed_nick_message{decide = continue_delivery,
                                         allow_pm = true,
                                         online = false} = Routed, StateData) ->
-    #routed_nick_message{packet = Packet, from = From,
-                         lang = Lang, nick = ToNick} = Routed,
+    #routed_nick_message{packet = Packet, from = From, nick = ToNick} = Routed,
     RoomJID = jid:replace_resource(StateData#state.jid, ToNick),
-    send_error_only_occupants(<<"messages">>, Packet, Lang, RoomJID, From),
+    send_error_only_occupants(<<"messages">>, Packet, RoomJID, From),
     StateData;
 route_nick_message(#routed_nick_message{decide = continue_delivery, allow_pm = false,
-    packet = Packet, from = From,
-    lang = Lang, nick = ToNick}, StateData) ->
+    packet = Packet, from = From, nick = ToNick}, StateData) ->
     ErrText = <<"It is not allowed to send private messages">>,
     Err = jlib:make_error_reply(
-        Packet, mongoose_xmpp_errors:forbidden(Lang, ErrText)),
+        Packet, mongoose_xmpp_errors:forbidden(ErrText)),
     route_error(ToNick, From, Err, StateData),
     StateData.
 
@@ -4483,32 +4437,32 @@ route_nick_iq(#routed_nick_iq{allow_query = true, online = {true, _, _}, jid = f
     iq = reply}, _StateData) ->
     ok;
 route_nick_iq(#routed_nick_iq{allow_query = true, online = {true, _, _}, jid = false,
-    packet = Packet, lang = Lang, from = From, nick = ToNick}, StateData) ->
+    packet = Packet, from = From, nick = ToNick}, StateData) ->
     ErrText = <<"Recipient is not in the conference room">>,
     Err = jlib:make_error_reply(
-        Packet, mongoose_xmpp_errors:item_not_found(Lang, ErrText)),
+        Packet, mongoose_xmpp_errors:item_not_found(ErrText)),
     route_error(ToNick, From, Err, StateData);
 route_nick_iq(#routed_nick_iq{allow_query = true, online = {true, NewId, FromFull},
     jid = ToJID, packet = Packet, stanza = StanzaId}, StateData) ->
     {ok, #user{nick = FromNick}} = maps:find(jid:to_lower(FromFull),
         StateData#state.users),
     {ToJID2, Packet2} = handle_iq_vcard(FromFull, ToJID, StanzaId, NewId, Packet),
-    ejabberd_router:route(
-        jid:replace_resource(StateData#state.jid, FromNick),
-        ToJID2, Packet2);
+    mongoose_router:route(
+        mongoose_acc:new(
+            jid:replace_resource(StateData#state.jid, FromNick),
+            ToJID2, Packet2, ?LOCATION));
 route_nick_iq(#routed_nick_iq{online = {false, _, _}, iq = reply}, _StateData) ->
     ok;
 route_nick_iq(#routed_nick_iq{online = {false, _, _}, from = From, nick = ToNick,
-                              packet = Packet, lang = Lang}, StateData) ->
+                              packet = Packet}, StateData) ->
     RoomJID = jid:replace_resource(StateData#state.jid, ToNick),
-    send_error_only_occupants(<<"queries">>, Packet, Lang, RoomJID, From);
+    send_error_only_occupants(<<"queries">>, Packet, RoomJID, From);
 route_nick_iq(#routed_nick_iq{iq = reply}, _StateData) ->
     ok;
-route_nick_iq(#routed_nick_iq{packet = Packet, lang = Lang, nick = ToNick,
-                              from = From}, StateData) ->
+route_nick_iq(#routed_nick_iq{packet = Packet, nick = ToNick, from = From}, StateData) ->
     ErrText = <<"Queries to the conference members are "
                 "not allowed in this room">>,
-    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_allowed(Lang, ErrText)),
+    Err = jlib:make_error_reply(Packet, mongoose_xmpp_errors:not_allowed(ErrText)),
     route_error(ToNick, From, Err, StateData).
 
 
@@ -4535,27 +4489,23 @@ make_voice_approval_form(From, Nick, Role) ->
                                       ns => ?NS_MUC_REQUEST, fields => Fields}),
     #xmlel{name = <<"message">>, children = [Form]}.
 
--spec xfield(binary(), any(), binary(), binary(), ejabberd:lang()) -> mongoose_data_forms:field().
-xfield(Type, Label, Var, Val, Lang) ->
-    #{type => Type, label => service_translations:do(Lang, Label), var => Var, values => [Val]}.
+-spec xfield(binary(), any(), binary(), binary()) -> mongoose_data_forms:field().
+xfield(Type, Label, Var, Val) ->
+    #{type => Type, label => Label, var => Var, values => [Val]}.
 
--spec boolxfield(any(), binary(), any(), ejabberd:lang()) -> mongoose_data_forms:field().
-boolxfield(Label, Var, Val, Lang) ->
+-spec boolxfield(any(), binary(), any()) -> mongoose_data_forms:field().
+boolxfield(Label, Var, Val) ->
     xfield(<<"boolean">>, Label, Var,
         case Val of
             true -> <<"1">>;
             _ -> <<"0">>
-        end, Lang).
+        end).
 
-stringxfield(Label, Var, Val, Lang) ->
-    xfield(<<"text-single">>, Label, Var, Val, Lang).
+stringxfield(Label, Var, Val) ->
+    xfield(<<"text-single">>, Label, Var, Val).
 
-privatexfield(Label, Var, Val, Lang) ->
-    xfield(<<"text-private">>, Label, Var, Val, Lang).
-
-notify_users_modified(#state{host_type = HostType, jid = JID, users = Users} = State) ->
-    mod_muc_log:set_room_occupants(HostType, self(), JID, maps:values(Users)),
-    State.
+privatexfield(Label, Var, Val) ->
+    xfield(<<"text-private">>, Label, Var, Val).
 
 ls(LogMap, State) ->
     maps:merge(LogMap, #{room => State#state.room,
@@ -4581,13 +4531,11 @@ maybe_add_x_element(#xmlel{children = Children} = Msg) ->
             Msg#xmlel{children = NewChildren}
     end.
 
-kick_stanza_for_old_protocol(Packet) ->
-    Lang = exml_query:attr(Packet, <<"xml:lang">>, <<>>),
+kick_stanza_for_old_protocol() ->
     ErrText = <<"You are not in the room.">>,
-    ErrText2 = service_translations:do(Lang, ErrText),
     Response = #xmlel{name = <<"presence">>, attrs = #{<<"type">> => <<"unavailable">>}},
     ItemAttrs = #{<<"affiliation">> => <<"none">>, <<"role">> => <<"none">>},
-    ItemEls = [#xmlel{name = <<"reason">>, children = [#xmlcdata{content = ErrText2}]}],
+    ItemEls = [#xmlel{name = <<"reason">>, children = [#xmlcdata{content = ErrText}]}],
     Status = [status_code(110), status_code(307), status_code(333)],
     jlib:append_subtags(
         Response,

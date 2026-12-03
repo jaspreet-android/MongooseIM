@@ -3,8 +3,15 @@
 -compile([export_all, nowarn_export_all]).
 
 -import(distributed_helper, [mim/0, rpc/4, subhost_pattern/1]).
--import(domain_helper, [host_type/0, domain_to_host_type/2, domain/0]).
+-import(domain_helper, [host_type/0,
+                        secondary_host_type/0,
+                        domain_to_host_type/2,
+                        domain/0,
+                        secondary_domain/0]).
 -import(config_parser_helper, [mod_config/2]).
+-import(muc_helper, [get_member_list/2]).
+-import(pubsub_tools, [create_node/3, delete_node/3, get_items/3, publish/4, subscribe/3,
+                       receive_item_notification/4]).
 
 -include("mam_helper.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -28,6 +35,10 @@ all() ->
      {group, markers_removal},
      {group, vcard_removal},
      {group, last_removal},
+     {group, broadcast_removal},
+     {group, push_removal},
+     {group, pubsub_removal},
+     {group, blocklist_removal},
      {group, removal_failures}
     ].
 
@@ -50,6 +61,11 @@ groups() ->
      {markers_removal, [], [markers_removal]},
      {vcard_removal, [], [vcard_removal]},
      {last_removal, [], [last_removal]},
+     {broadcast_removal, [], [broadcast_removal]},
+     {push_removal, [], [push_removal,
+                         push_removal_keeps_other_domain_subscriptions]},
+     {pubsub_removal, [], [pep_removal]},
+     {blocklist_removal, [], [blocklist_removal]},
      {removal_failures, [], [removal_stops_if_handler_fails]}
     ].
 
@@ -78,6 +94,18 @@ init_per_group(auth_removal = Group, Config) ->
         false ->
             {skip, require_internal_or_rdbms}
     end;
+init_per_group(broadcast_removal = Group, Config) ->
+    case mongoose_helper:is_rdbms_enabled(host_type()) andalso is_rdbms_auth_enabled() of
+        true ->
+            broadcast_helper:create_many_users(10),
+            HostTypes = domain_helper:host_types(),
+            Config2 = dynamic_modules:save_modules(HostTypes, Config),
+            [dynamic_modules:ensure_modules(HostType, group_to_modules(Group)) ||
+                HostType <- HostTypes],
+            Config2;
+        false ->
+            {skip, require_rdbms_and_rdbms_auth}
+    end;
 init_per_group(Group, Config) ->
     case mongoose_helper:is_rdbms_enabled(host_type()) of
         true ->
@@ -93,6 +121,15 @@ init_per_group(Group, Config) ->
 end_per_group(auth_removal, Config) ->
     case is_internal_or_rdbms() of
         true ->
+            dynamic_modules:restore_modules(Config);
+        false ->
+            ok
+    end;
+end_per_group(broadcast_removal, Config) ->
+    case mongoose_helper:is_rdbms_enabled(host_type()) andalso is_rdbms_auth_enabled() of
+        true ->
+            broadcast_helper:delete_many_users(10),
+            broadcast_helper:clean_broadcast_jobs(),
             dynamic_modules:restore_modules(Config);
         false ->
             ok
@@ -143,12 +180,25 @@ group_to_modules(markers_removal) ->
 group_to_modules(vcard_removal) ->
     [{mod_vcard, mod_config(mod_vcard, #{backend => rdbms})}];
 group_to_modules(last_removal) ->
-    [{mod_last, mod_config(mod_last, #{backend => rdbms})}].
+    [{mod_last, mod_config(mod_last, #{backend => rdbms})}];
+group_to_modules(broadcast_removal) ->
+    [{mod_broadcast, #{backend => rdbms, lease_time => 600}}];
+group_to_modules(push_removal) ->
+    PushOpts = #{backend => rdbms},
+    [{mod_event_pusher, #{push => config_parser_helper:config([modules, mod_event_pusher, push], PushOpts)}}];
+group_to_modules(pubsub_removal) ->
+    [{mod_pubsub, mod_config(mod_pubsub, #{backend => rdbms})}];
+group_to_modules(blocklist_removal) ->
+    [{mod_blocklist, #{backend => rdbms}}].
 
 is_internal_or_rdbms() ->
     AuthMods = mongoose_helper:auth_modules(),
     Pred = fun(E) -> E == ejabberd_auth_internal orelse E == ejabberd_auth_rdbms end,
     lists:any(Pred, AuthMods).
+
+is_rdbms_auth_enabled() ->
+    AuthMods = mongoose_helper:auth_modules(),
+    lists:member(ejabberd_auth_rdbms, AuthMods).
 
 %%%===================================================================
 %%% Testcase specific setup/teardown
@@ -158,6 +208,9 @@ init_per_testcase(muc_removal, Config) ->
     muc_helper:load_muc(),
     mongoose_helper:ensure_muc_clean(),
     escalus:init_per_testcase(muc_removal, Config);
+init_per_testcase(removal_stops_if_handler_fails = TestCase, Config) ->
+    cth_error_report:expect({what, hook_failed}),
+    escalus:init_per_testcase(TestCase, Config);
 init_per_testcase(roster_removal, ConfigIn) ->
     Config = roster_helper:set_versioning(true, true, ConfigIn),
     escalus:init_per_testcase(roster_removal, Config);
@@ -262,7 +315,11 @@ muc_removal(Config0) ->
         run_remove_domain(),
         ?assertMatch([], get_muc_rooms(MucHost)),
         ?assertMatch([], get_muc_room_aff(Domain)),
-        ?assertMatch({error, not_registered}, get_muc_registered(MucHost, AliceJid))
+        ?assertMatch({error, not_registered}, get_muc_registered(MucHost, AliceJid)),
+        % make sure the room is not running (it used to)
+        ListResponse = get_member_list(Alice, ?config(room, Config)),
+        escalus:assert(is_error, [<<"cancel">>, <<"item-not-found">>], ListResponse),
+        ok
     end).
 
 muc_light_removal(Config0) ->
@@ -454,10 +511,135 @@ last_removal(Config0) ->
         end,
     escalus:fresh_story_with_config(Config0, [{alice, 1}, {bob, 1}], F).
 
+broadcast_removal(Config) ->
+    JobName = ?FUNCTION_NAME,
+    escalus:fresh_story(Config, [{alice, 1}, {alice_bis, 1}], fun(Alice, AliceBis) ->
+        Domain = domain(),
+        SecondaryDomain = secondary_domain(),
+        AliceJid = escalus_client:short_jid(Alice),
+        AliceBisJid = escalus_client:short_jid(AliceBis),
+        JobSpec = broadcast_helper:slow_job_spec(Domain, AliceJid, JobName),
+        OtherJobSpec = broadcast_helper:slow_job_spec(SecondaryDomain, AliceBisJid, JobName),
+
+        {ok, JobId} = broadcast_helper:start_broadcast(JobSpec),
+        broadcast_helper:wait_until_worker_started(host_type(), JobId),
+        {ok, [_]} = broadcast_helper:get_broadcasts(Domain, 10, 0),
+
+        {ok, OtherJobId} = broadcast_helper:start_broadcast(OtherJobSpec),
+        broadcast_helper:wait_until_worker_started(secondary_host_type(), OtherJobId),
+        {ok, [_]} = broadcast_helper:get_broadcasts(SecondaryDomain, 10, 0),
+
+        run_remove_domain(),
+
+        {ok, []} = broadcast_helper:get_broadcasts(Domain, 10, 0),
+        false = broadcast_helper:does_worker_for_job_exist(host_type(), JobId),
+
+        {ok, [_]} = broadcast_helper:get_broadcasts(SecondaryDomain, 10, 0),
+        true = broadcast_helper:does_worker_for_job_exist(secondary_host_type(), OtherJobId)
+    end).
+
+push_removal(Config) ->
+    escalus:fresh_story(Config, [{alice, 1}], fun(Alice) ->
+        %% Alice enables push notifications
+        PubsubJID = <<"pubsub.localhost">>,
+        Node = <<"test_node">>,
+        EnableStanza = push_helper:enable_stanza(PubsubJID, Node),
+        escalus:send(Alice, EnableStanza),
+        escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice)),
+        %% Check that the subscription exists in the database
+        AliceJid = jid:from_binary(escalus_client:short_jid(Alice)),
+        {ok, Services} = rpc(mim(), mod_event_pusher_push_backend, get_publish_services,
+                             [host_type(), AliceJid]),
+        ?assertMatch([_], Services),
+        %% Remove domain and check that push subscriptions are removed
+        run_remove_domain(),
+        {ok, ServicesAfter} = rpc(mim(), mod_event_pusher_push_backend, get_publish_services,
+                                  [host_type(), AliceJid]),
+        ?assertMatch([], ServicesAfter)
+    end).
+
+push_removal_keeps_other_domain_subscriptions(Config) ->
+    escalus:fresh_story(Config, [{alice, 1}, {alice_bis, 1}], fun(Alice, AliceBis) ->
+        %% Both Alice (domain()) and AliceBis (other domain) enable push notifications
+        PubsubJID = <<"pubsub.localhost">>,
+        Node = <<"test_node">>,
+        EnableStanza = push_helper:enable_stanza(PubsubJID, Node),
+
+        escalus:send(Alice, EnableStanza),
+        escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice)),
+
+        escalus:send(AliceBis, EnableStanza),
+        escalus:assert(is_iq_result, escalus:wait_for_stanza(AliceBis)),
+
+        %% Verify both subscriptions exist
+        AliceJid = jid:from_binary(escalus_client:short_jid(Alice)),
+        AliceBisJid = jid:from_binary(escalus_client:short_jid(AliceBis)),
+
+        {ok, AliceServices} = rpc(mim(), mod_event_pusher_push_backend, get_publish_services,
+                                  [host_type(), AliceJid]),
+        {ok, AliceBisServices} = rpc(mim(), mod_event_pusher_push_backend, get_publish_services,
+                                      [host_type(), AliceBisJid]),
+        ?assertMatch([_], AliceServices),
+        ?assertMatch([_], AliceBisServices),
+
+        %% Remove domain() and verify only Alice's subscription is removed
+        run_remove_domain(),
+
+        {ok, AliceServicesAfter} = rpc(mim(), mod_event_pusher_push_backend, get_publish_services,
+                                       [host_type(), AliceJid]),
+        {ok, AliceBisServicesAfter} = rpc(mim(), mod_event_pusher_push_backend, get_publish_services,
+                                          [host_type(), AliceBisJid]),
+        ?assertMatch([], AliceServicesAfter),
+        ?assertMatch([_], AliceBisServicesAfter)
+    end).
+
+pep_removal(Config) ->
+    escalus:fresh_story(Config, [{alice, 1}, {alice_bis, 1}], fun(Alice, AliceBis) ->
+        RemovedNode = pep_node(Alice),
+        create_node(Alice, RemovedNode, [{config, [{~"pubsub#access_model", ~"open"}]}]),
+        publish(Alice, ~"item0", RemovedNode, []),
+
+        OtherNode = pep_node(AliceBis),
+        create_node(AliceBis, OtherNode, [{config, [{~"pubsub#access_model", ~"open"}]}]),
+        subscribe(Alice, OtherNode, []),
+
+        %% Get items and test cross-domain subscriptions before removal
+        get_items(AliceBis, RemovedNode, [{expected_result, [~"item0"]}]),
+        publish(AliceBis, ~"item1", OtherNode, []),
+        receive_item_notification(Alice, ~"item1", OtherNode, []),
+        get_items(AliceBis, OtherNode, [{expected_result, [~"item1"]}]),
+
+        run_remove_domain(),
+
+        %% Removed node should not exist
+        NotFoundOpts = [{expected_error_type, {~"cancel", ~"item-not-found"}}],
+        get_items(AliceBis, RemovedNode, NotFoundOpts),
+
+        %% Removed user's subscription should not exist
+        publish(AliceBis, ~"item2", OtherNode, []),
+        [] = escalus:wait_for_stanzas(Alice, 1, 500),
+
+        %% Items on another node should not be deleted
+        get_items(AliceBis, OtherNode, [{expected_result, [~"item1", ~"item2"]}]),
+
+        delete_node(AliceBis, OtherNode, [])
+    end).
+
+blocklist_removal(Config) ->
+    escalus_fresh:story(Config, [{alice, 1}], fun(Alice) ->
+        HostType = host_type(),
+        #jid{luser = LUser, lserver = LServer} = Jid = jid:from_binary(escalus_client:full_jid(Alice)),
+        rpc(mim(), mod_blocklist_api, add_user, [Jid, <<"Spam">>]),
+        ?assertEqual({ok, <<"Spam">>}, rpc(mim(), mod_blocklist_rdbms, get_block, [HostType, LUser, LServer])),
+        run_remove_domain(),
+        ?assertEqual(not_found, rpc(mim(), mod_blocklist_rdbms, get_block, [HostType, LUser, LServer]))
+    end).
+
 removal_stops_if_handler_fails(Config0) ->
     mongoose_helper:inject_module(?MODULE),
     F = fun(Config, Alice) ->
-        start_domain_removal_hook(),
+        Handler = hook_handler(),
+        hook_helper:add_handler(Handler),
         Room = muc_helper:fresh_room_name(),
         MucHost = muc_light_helper:muc_host(),
         muc_light_helper:create_room(Room, MucHost, alice, [], Config, muc_light_helper:ver(1)),
@@ -467,28 +649,16 @@ removal_stops_if_handler_fails(Config0) ->
         mam_helper:wait_for_room_archive_size(MucHost, Room, 1),
         run_remove_domain(),
         mam_helper:wait_for_room_archive_size(MucHost, Room, 1),
-        stop_domain_removal_hook(),
+        hook_helper:delete_handler(Handler),
         run_remove_domain(),
         mam_helper:wait_for_room_archive_size(MucHost, Room, 0)
         end,
     escalus_fresh:story_with_config(Config0, [{alice, 1}], F).
 
 %% Helpers
-start_domain_removal_hook() ->
-    rpc(mim(), ?MODULE, rpc_start_domain_removal_hook, [host_type()]).
 
-stop_domain_removal_hook() ->
-    rpc(mim(), ?MODULE, rpc_stop_domain_removal_hook, [host_type()]).
-
-rpc_start_domain_removal_hook(HostType) ->
-    gen_hook:add_handler(remove_domain, HostType,
-                         fun ?MODULE:domain_removal_hook_fn/3,
-                         #{}, 30). %% Priority is so that it comes before muclight and mam
-
-rpc_stop_domain_removal_hook(HostType) ->
-    gen_hook:delete_handler(remove_domain, HostType,
-                            fun ?MODULE:domain_removal_hook_fn/3,
-                            #{}, 30).
+hook_handler() ->
+    {remove_domain, host_type(), fun ?MODULE:domain_removal_hook_fn/3, #{}, 30}.
 
 domain_removal_hook_fn(Acc, _Params, _Extra) ->
     F = fun() -> throw(first_time_needs_to_fail) end,
@@ -562,6 +732,9 @@ block_muclight_user(Bob, Alice) ->
     BlocklistChange = [{user, deny, AliceJIDBin}],
     escalus:send(Bob, muc_light_helper:stanza_blocking_set(BlocklistChange)),
     escalus:assert(is_iq_result, escalus:wait_for_stanza(Bob)).
+
+pep_node(Client) ->
+    pep_SUITE:pep_node(Client, pep_SUITE:random_node_ns()).
 
 my_banana(NS) ->
     #xmlel{

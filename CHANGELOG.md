@@ -1,3 +1,311 @@
+# [MongooseIM 6.11.0](https://github.com/esl/MongooseIM/releases/tag/6.11.0) - 2026-11-19
+
+## Highlights
+- Improved push notification delivery with async handling through MongoosePush
+
+## Changed
+- Push notification delivery in `mod_push_service_mongoosepush` can now buffer requests and dispatch them asynchronously (#4820)
+
+## Fixed
+- Allow user removal with JWT auth and properly clean up user data when removed (#4822)
+- Skip failed rooms when forgetting rooms of a removed user to prevent crashes (#4823)
+- Trigger incoming call notifications only for the JMI `propose` event (#4826)
+
+## Other
+- Improved CI scripts for starting and monitoring CircleCI pipelines (#4828, #4831)
+
+## Commits, merged PRs and closed issues
+- [List of merged PRs](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+base%3Amaster+milestone%3A6.11.0)
+
+- [List of closed issues](https://github.com/esl/MongooseIM/issues?q=is%3Aissue+is%3Aclosed+closed%3A2026-10-14..2026-11-19)
+
+- [Repository history for this release](https://github.com/esl/MongooseIM/graphs/contributors?from=2026-10-14&to=2026-11-19&type=c)
+
+- [List of merged PRs based on merge date](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+base%3Amaster+milestone%3A6.11.0+sort%3Aupdated-desc)
+
+# [MongooseIM 6.10.0](https://github.com/esl/MongooseIM/releases/tag/6.10.0) - 2026-10-15
+
+## Highlights
+- Introduced a new format for Jingle Message Initiation push notifications.
+- Improved GraphQL metric queries and last-activity results for online users.
+- Hardened atom conversion and Erlang term decoding, and added the SAFE scanner to CI.
+- Fixed connection handling, dynamic-domain S2S routing, and run-time ETS table ownership.
+
+## Changed
+- Jingle push notifications carry JMI session data, use data-only MongoosePush requests, and route to APNs topics ending in `.voip` (#4802)
+- Upgraded `fast_scram` to 0.7.3 and `fast_pbkdf2` to 2.1.0, fixing a potential memory leak (#4816)
+
+## Fixed
+- Fixed crashes on unusable PROXY protocol headers, including address-less proxy health checks (#4795)
+- Fixed crashes when an SSE handler terminates before its state is initialized (#4796)
+- Run-time ETS tables now use a dedicated heir process, avoiding unexpected transfer messages to `ejabberd_sup` (#4798)
+- Fixed GraphQL resolver errors for roster subscription states, large Mnesia integer results and metric queries (#4806)
+- Dynamic domains and their subdomains are now treated as local when checking S2S routing targets (#4809)
+- GraphQL last-activity queries now return the current timestamp and `Online` status for users with available presence (#4814)
+- Removed a console warning from `nodetool` (#4817)
+- Prevented possible crash errors logged when a client disconnected too early (#4819)
+
+## Removed
+- Removed the unused StatsD reporter dependency and startup code (#4813)
+- Removed unreachable external-authentication cache code and the dead `extauth_cache` option (#4815)
+
+## Other
+- Added the SAFE scanner to CircleCI and GitHub Actions, hardened atom conversion and stored MAM message decoding, introduced `ClusterNodeName` validation for GraphQL cluster metric queries, and corrected JWT algorithm names (#4783)
+- Replaced MinIO with RustFS in the test infrastructure and updated HTTP upload documentation (#4797, #4808)
+- Expanded unexpected-message tests for `gen_server` processes (#4800)
+- Fixed unexpected errors in tests (#4804, #4805, #4807, #4810)
+
+## Commits, merged PRs and closed issues
+- [List of merged PRs](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+base%3Amaster+milestone%3A6.10.0)
+
+- [List of closed issues](https://github.com/esl/MongooseIM/issues?q=is%3Aissue+is%3Aclosed+closed%3A2026-09-10..2026-10-15)
+
+- [Repository history for this release](https://github.com/esl/MongooseIM/graphs/contributors?from=2026-09-10&to=2026-10-15&type=c)
+
+- [List of merged PRs based on merge date](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+base%3Amaster+milestone%3A6.10.0+sort%3Aupdated-desc)
+
+## Special thanks to our contributors
+- [@fen-pl](https://github.com/fen-pl) for the original StatsD reporter cleanup (#4812)
+
+# [MongooseIM 6.9.0](https://github.com/esl/MongooseIM/releases/tag/6.9.0) - 2026-09-10
+
+## Highlights
+- Added configurable, rule-based push notification handling as an alternative to plugins.
+- Push notifications now use routing-time session state instead of the general presence status.
+- Fixed `mod_muc_light` preventing the last admin from leaving a room.
+- Tightened GraphQL schema nullability and added a `SafeInt` scalar for large metric values.
+
+## Added
+- Added configurable, rule-based push notification handling as an alternative to plugins, with ordered rules and `push`/`skip` actions (#4781)
+
+## Changed
+- `mod_event_pusher` no longer emits received-message events for non-user targets (#4777)
+- Push notifications now also fire for CSI-inactive recipients (#4779)
+- Tightened GraphQL schema nullability across many fields and arguments (#4772)
+
+## Fixed
+- Fixed `mod_muc_light` preventing the last admin from leaving a room when `promote_on_last_owner_leave` is disabled (#4780)
+
+## Other
+- Classified expected errors logged during big test runs (#4778)
+- Fixed s2s DNS lookup tests depending on the local DNS resolver (#4792)
+- CI fixes: a fixed docs build, and an avoided CircleCI timeout in the packages pipeline (#4791, #4793)
+
+## Commits, merged PRs and closed issues
+- [List of merged PRs](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.9.0)
+
+- [List of closed issues](https://github.com/esl/MongooseIM/issues?q=is%3Aissue+is%3Aclosed+closed%3A2026-08-24..2026-09-10)
+
+- [Repository history for this release](https://github.com/esl/MongooseIM/graphs/contributors?from=2026-08-24&to=2026-09-10&type=c)
+
+- [List of merged PRs based on merge date](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.9.0+sort%3Aupdated-desc)
+
+# [MongooseIM 6.8.1](https://github.com/esl/MongooseIM/releases/tag/6.8.1) - 2026-08-24
+
+## Highlights
+- Added configurable default node configuration for the new `mod_pubsub`.
+- Fixed HTTP authentication handling for unexpected service response codes.
+- Fixed C2S listener shutdown handling.
+- Migrated the documentation build setup to Zensical.
+- Removed the deprecated `mod_muc_light` legacy mode and its XEP-0045 compatibility codec.
+
+## Added
+- Added `modules.mod_pubsub.default_node_config.access_model` and `modules.mod_pubsub.default_node_config.max_items`, allowing deployments to choose default configuration for newly created PEP nodes (#4767)
+
+## Changed
+- Upgraded CETS to 0.3.2, fixing a long-running retry loop when multiple nodes tried to join at once and failed to acquire the global lock (#4762)
+- Migrated the documentation build setup to Zensical (#4763, #4771, #4775, #4776)
+
+## Fixed
+- HTTP authentication now rejects operations cleanly when the auth service returns unexpected status codes, such as 500 or 503, instead of crashing with a `case_clause` error (#4764)
+- Fixed C2S listener shutdown issues (#4770)
+
+## Removed
+- Removed the deprecated `legacy_mode` option from `mod_muc_light`, together with the legacy XEP-0045 compatibility codec (#4754)
+
+## Other
+- Added big test coverage for HTTP authentication (#4766, #4774)
+
+## Commits, merged PRs and closed issues
+- [List of merged PRs](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.8.1)
+
+- [List of closed issues](https://github.com/esl/MongooseIM/issues?q=is%3Aissue+is%3Aclosed+closed%3A2026-08-04..2026-08-24)
+
+- [Repository history for this release](https://github.com/esl/MongooseIM/graphs/contributors?from=2026-08-04&to=2026-08-24&type=c)
+
+- [List of merged PRs based on merge date](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.8.1+sort%3Aupdated-desc)
+
+## Special thanks to our contributors
+- [@JoseClementeSantos](https://github.com/JoseClementeSantos) for the listener pattern matching fix (#4768)
+- [@ryblovAV](https://github.com/ryblovAV) for the original CETS concurrent join retry fix ([esl/cets#64](https://github.com/esl/cets/pull/64))
+
+# [MongooseIM 6.8.0](https://github.com/esl/MongooseIM/releases/tag/6.8.0) - 2026-08-04
+
+## Highlights
+- **Security fix:** GraphQL requests could skip the `use` and `protected` directives, bypassing authorization checks. Deployments exposing the GraphQL API should upgrade.
+- New performance-focused `mod_pubsub`, implementing PEP with selected parts of XEP-0060. The previous implementation is available as `mod_pubsub_old` and is deprecated.
+- `mod_broadcast` lets administrators send announcements to all users of a domain.
+- Support for Erlang/OTP 29, with OTP 26 no longer supported.
+- Multiple MUC and MUC Light improvements, better aligned with XEP-0045.
+
+## Added
+- New `mod_pubsub` implementing PEP, with user/domain removal and GDPR data retrieval. It uses a new schema with no data migration from `mod_pubsub_old` (#4731, #4738, #4740)
+- Support for `max_items` in PEP, with the `max_items_per_node` server-imposed limit (#4741, #4742)
+- `mod_broadcast` for messaging all users of a domain, managed with the GraphQL Admin API (#4724)
+- `listRooms` admin GraphQL query in `mod_muc_light` (#4744)
+- Per-room configuration overrides and the `promote_on_last_owner_leave` option in `mod_muc_light` (#4749)
+- Message hints support for push notifications, including basic Jingle message handling (#4739)
+- The `tls_cert_remaining_days` metric, and support for passing extra arguments to metric probes (#4725)
+- Database migration scripts for this release (#4748)
+
+## Changed
+- Added Erlang/OTP 29 support and dropped OTP 26 (#4743)
+- Aligned `muc#roomconfig_allowinvites` with XEP-0045, gating invitations by role instead of affiliation (#4733)
+- Admins can now change reserved nicknames through the MUC member list (#4735)
+- Bumped supported XEP versions, and unified `mod_vcard_ldap` behaviour for missing vCards with other backends (#4721)
+- `router_no_route_found` is now a global metric, and its log is less severe (#4730)
+- Updated `mongooseim-docker`, where cluster join detection uses a `.joined` marker instead of Mnesia files (#4719)
+- Updated the `exml` and `erlang_doctor` dependencies (#4737, #4755)
+
+## Fixed
+- Fixed the default host of `mod_http_upload` (#4745)
+- Fixed an authorization bypass in the GraphQL API: a named operation submitted without `operationName` skipped directive processing, so the `use` and `protected` checks were never applied (#4734)
+- Added the missing `BareJID` output conversion in the GraphQL API, removing unnecessary `notice` logs (#4756)
+- Fixed `mod_ping` sending pings after `ping_interval` plus `ping_req_timeout` instead of just `ping_interval` (#4761)
+- Fixed a crash when ordering S2S SRV records, which broke outgoing S2S connections (#4760)
+
+## Removed
+- Removed `mod_muc_log` (#4708)
+- Removed system message translation support (#4728)
+- Deprecated `mod_pubsub_old`, the previous PubSub implementation (#4731)
+- Deprecated the `legacy_mode` option of `mod_muc_light` (#4746)
+
+## Other
+- Improved test coverage, together with the resulting code fixes (#4720, #4747)
+- CI improvements: big test presets synced with CircleCI, a fixed codecov uploader script, and a pinned `zazkia` version (#4717, #4727, #4729, #4751)
+- Documentation updates: a Docker guide, improved MUC Light docs, and testing guide fix (#4732, #4752, #4753)
+
+## Commits, merged PRs and closed issues
+- [List of merged PRs](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.8.0)
+
+- [List of closed issues](https://github.com/esl/MongooseIM/issues?q=is%3Aissue+is%3Aclosed+closed%3A2026-05-13..2026-08-04)
+
+- [Repository history for this release](https://github.com/esl/MongooseIM/graphs/contributors?from=2026-05-13&to=2026-08-04&type=c)
+
+- [List of merged PRs based on merge date](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.8.0+sort%3Aupdated-desc)
+
+## Special thanks to our contributors
+- [@niecore](https://github.com/niecore) for fixing the ping interval in `mod_ping` (#4672)
+- [@aszlig](https://github.com/aszlig) for fixing the S2S SRV record ordering (#4759)
+
+# [MongooseIM 6.7.0](https://github.com/esl/MongooseIM/releases/tag/6.7.0) - 2026-05-13
+
+## Highlights
+- Lightweight and performance-focused implementation of entity capabilities, supporting XEP-0115 and XEP-0390.
+- Migrated project artifacts to [trymongoose.im](https://trymongoose.im/downloads)
+- MongooseICE was removed from the documentation and replaced with a guide on integrating MIM with Coturn
+- Cleaned up legacy modules
+- Various enhancements and bug fixes
+
+## Added
+- Added dynamic domains support in `mod_push_service_mongoosepush` (#4686)
+- Introduced the `wpool_queue_lengths` metric (#4657, #4709)
+- Introduced cross-node error aggregation in tests for better observability (#4680, #4693, #4698, #4701)
+
+## Changed
+- Reimplemented `mod_caps`, supporting XEP-0115 and XEP-0390, and aligning hashing with XEP-0300 and XEP-0414 (#4681)
+- Migrated artifacts to [trymongoose.im](https://trymongoose.im/downloads) (#4697, #4702, #4706, #4710, #4712)
+- Improved script portability (#4703)
+- Changed the `externalId` GQL field type to ID in `mod_external_filter` (#4684)
+
+## Fixed
+
+- Fixed an issue with removing users from MUC rooms (#4688)
+
+## Removed
+- Replaced legacy routing module with `mongoose_router` (#4695)
+- Removed `mod_jingle_sip` (#4705)
+- Deprecated `mod_muc_log` (#4707)
+- Removed MongooseICE from documentation and replaced it with a tutorial on how to integrate MIM with Coturn (#4677, #4694)
+
+## Other
+- Updated big test presets (#4682, #4692)
+- Reduced log noise in `mongoose_s2s_in` (#4689)
+- Coverage is now collected separately on each node (#4690)
+- Updated OTP and dependencies (#4700, #4704)
+
+## Commits, merged PRs and closed issues
+- [List of merged PRs](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.7.0)
+
+- [List of closed issues](https://github.com/esl/MongooseIM/issues?q=is%3Aissue+is%3Aclosed+closed%3A2026-03-18..2026-05-13)
+
+- [Repository history for this release](https://github.com/esl/MongooseIM/graphs/contributors?from=2026-03-18&to=2026-05-13&type=c)
+
+- [List of merged PRs based on merge date](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.7.0+sort%3Aupdated-desc)
+
+# [MongooseIM 6.6.0](https://github.com/esl/MongooseIM/releases/tag/6.6.0) - 2026-03-18
+
+## Highlights
+- `mod_external_filter` allows MongooseIM to filter messages by sending GraphQL queries to an external service.
+- `mod_blocklist` allows administrators to block and unblock selected users.
+- New GraphQL queries provide insight into host types, modules, and services configuration.
+- Added support for XEP-0359, XEP-0431, and XEP-0440.
+- Refreshed audio-video capabilities.
+- Improved event pushing to external services like RabbitMQ and Redis.
+- Removed the deprecated REST API and support for the MS SQL database.
+
+## Added
+- GraphQL: `allDomains` query, `listUsers` pagination, host types with their configuration, all-stanzas subscription (#4597, #4606, #4607, #4618, #4656)
+- Prometheus support in anonymized Google Analytics (#4609)
+- Event pushing: auto-unarchive broadcast and dynamic domains support in `mod_event_pusher` (#4610, #4629)
+- Official support for full-text search (XEP-0431) (#4627)
+- SASL Channel-Binding Type Capability (XEP-0440) (#4631)
+- Stable stanza IDs (XEP-0359) (#4633)
+- SSLKEYLOGFILE support (#4634)
+- Blocklist administration module and API expansion (#4645, #4669)
+- External filter module for message delivery checks (#4651, #4658, #4661)
+- Additional validation of database configuration (#4659, #4667)
+- TURN REST API auth support (#4671)
+
+## Changed
+- RabbitMQ worker reconnection/refactor and outgoing pool queue limits (#4591, #4594, #4599)
+- TLS keyfile validation (#4595)
+- Redis connection username support (#4616)
+- Docker image improvements (#4617, #4632)
+- Reworked configuration for BOSH and WebSocket (#4623)
+- Enforced user agent for `mod_fast_auth_token` (#4628)
+- Audio/video capability refresh (#4640, #4650)
+- Deprecated `mod_jingle_sip` (#4660)
+
+## Fixed
+- Privacy blocking IQ should not stop stanzas sent by the server (#4600)
+- GraphQL API fixes for `cets` and `roster` (#4614, #4624)
+- Avoided `noproc` error in `mongoose_epmd` (#4637)
+- Fixed mongoose certificates (#4647)
+- Fixed global RabbitMQ pool crash (#4648)
+
+## Removed
+- MS SQL backend (#4603, #4604)
+- Deprecated REST API (already replaced by GraphQL) (#4635, #4664)
+
+## Other
+- CI/test reliability and coverage improvements (#4593, #4598, #4601, #4602, #4605, #4612, #4615, #4620, #4621, #4622, #4625, #4630, #4646, #4652, #4654, #4655, #4662, #4663, #4670, #4675)
+- Documentation updates for `mod_muc`, certificate reloading, and general cleanup (#4596, #4619, #4636, #4653)
+- Added `.elp.toml` for easier ELP usage (#4641)
+- Refactor (#4643, #4673)
+
+## Commits, merged PRs and closed issues
+- [List of merged PRs](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.6.0)
+
+- [List of closed issues](https://github.com/esl/MongooseIM/issues?q=is%3Aissue+is%3Aclosed+closed%3A2025-12-09..2026-03-18)
+
+- [Repository history for this release](https://github.com/esl/MongooseIM/graphs/contributors?from=2025-12-09&to=2026-03-18&type=c)
+
+- [List of merged PRs based on merge date](https://github.com/esl/MongooseIM/pulls?q=is%3Apr+is%3Amerged+milestone%3A6.6.0+sort%3Aupdated-desc)
+
+## Special thanks to our contributors
+- [@niecore](https://github.com/niecore) for adding `cets` to GraphQL allowed categories (#4614)
+
 # [MongooseIM 6.5.0](https://github.com/esl/MongooseIM/releases/tag/6.5.0) - 2025-12-08
 
 ## Highlights

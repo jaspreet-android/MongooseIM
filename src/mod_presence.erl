@@ -3,7 +3,7 @@
 -include("jlib.hrl").
 -include("mongoose_logger.hrl").
 
--behavior(gen_mod).
+-behaviour(gen_mod).
 
 -type presence() ::
          available
@@ -30,7 +30,14 @@
           pres_last :: undefined | exml:element(),
           pres_timestamp :: undefined | integer() % unix time in microseconds
          }).
--type state() :: #presences_state{}.
+-opaque state() :: #presences_state{}.
+
+-export_type([priority/0,
+              maybe_priority/0,
+              maybe_presence/0,
+              available/0,
+              subscriptions/0,
+              state/0]).
 
 -export([start/2, stop/1, hooks/1, supported_features/0]).
 -export([
@@ -45,11 +52,15 @@
          am_i_subscribed_to_presence/3,
          presence_unavailable_stanza/0,
          get_presence/1,
-         get_subscribed/1,
          set_presence/2,
+         get_presence_type/1,
          maybe_get_handler/1,
-         get_old_priority/1
+         is_subscribed/3,
+         put_state_in_acc/2,
+         get_state_from_acc/1
         ]).
+
+-ignore_xref([am_i_subscribed_to_presence/3]). % unused but still exported for tests/debugging
 
 -spec start(mongooseim:host_type(), gen_mod:module_opts()) -> ok.
 start(_HostType, _Opts) ->
@@ -76,10 +87,6 @@ supported_features() ->
 get_presence(Pid) ->
     mongoose_c2s:call(Pid, ?MODULE, get_presence).
 
--spec get_subscribed(pid()) -> [jid:jid()].
-get_subscribed(Pid) ->
-    mongoose_c2s:call(Pid, ?MODULE, get_subscribed).
-
 -spec set_presence(pid(), exml:element()) -> ok.
 set_presence(Pid, Message) ->
     mongoose_c2s:cast(Pid, ?MODULE, {set_presence, Message}).
@@ -90,7 +97,7 @@ user_send_presence(Acc, #{c2s_data := StateData}, _Extra) ->
     {FromJid, ToJid, Packet} = mongoose_acc:packet(Acc),
     case {get_presence_type(Acc), jid:are_bare_equal(FromJid, ToJid)} of
         {{error, invalid_presence}, _} ->
-            handle_invalid_presence_type(Acc, FromJid, ToJid, Packet, StateData);
+            handle_invalid_presence_type(Acc, FromJid, ToJid, Packet);
         {Type, true} ->
             Acc1 = presence_update(Acc, FromJid, ToJid, Packet, StateData, Type),
             {ok, Acc1};
@@ -105,20 +112,19 @@ user_receive_presence(Acc, #{c2s_data := StateData}, _Extra) ->
     case {get_presence_type(Acc), get_mod_state(StateData)} of
         {{error, invalid_presence}, _} ->
             {FromJid, ToJid, Packet} = mongoose_acc:packet(Acc),
-            handle_invalid_presence_type(Acc, FromJid, ToJid, Packet, StateData);
+            handle_invalid_presence_type(Acc, FromJid, ToJid, Packet);
         {_, {error, not_found}} ->
             {stop, Acc};
         {Type, Presences} ->
             handle_user_received_presence(Acc, Presences, Type)
     end.
 
--spec handle_invalid_presence_type(mongoose_acc:t(), jid:jid(), jid:jid(), exml:element(), mongoose_c2s:data()) ->
+-spec handle_invalid_presence_type(mongoose_acc:t(), jid:jid(), jid:jid(), exml:element()) ->
     mongoose_c2s_hooks:result().
-handle_invalid_presence_type(Acc, FromJid, ToJid, Packet, StateData) ->
-    Lang = mongoose_c2s:get_lang(StateData),
-    Error = mongoose_xmpp_errors:bad_request(Lang, <<"Invalid presence type">>),
+handle_invalid_presence_type(Acc, FromJid, ToJid, Packet) ->
+    Error = mongoose_xmpp_errors:bad_request(<<"Invalid presence type">>),
     Reply = jlib:make_error_reply(Packet, Error),
-    ejabberd_router:route(ToJid, FromJid, Acc, Reply),
+    mongoose_router:route(mongoose_acc:update(ToJid, FromJid, Reply, Acc)),
     {stop, Acc}.
 
 -spec user_terminate(mongoose_acc:t(), mongoose_c2s_hooks:params(), gen_hook:extra()) ->
@@ -172,19 +178,6 @@ foreign_event(Acc, #{c2s_data := StateData,
     #jid{luser = User, lresource = Resource} = mongoose_c2s:get_jid(StateData),
     Reply = {User, Resource, get_showtag(PresLast), get_statustag(PresLast)},
     Acc1 = mongoose_c2s_acc:to_acc(Acc, actions, [{reply, From, Reply}]),
-    {stop, Acc1};
-foreign_event(Acc, #{c2s_data := StateData,
-                     event_type := {call, From},
-                     event_tag := ?MODULE,
-                     event_content := get_subscribed}, _Extra) ->
-    Subscribed = case get_mod_state(StateData) of
-                     {error, not_found} ->
-                         [];
-                     Presences ->
-                         PresF = get_by_sub(Presences, from),
-                         maps:keys(PresF)
-                 end,
-    Acc1 = mongoose_c2s_acc:to_acc(Acc, actions, [{reply, From, Subscribed}]),
     {stop, Acc1};
 foreign_event(Acc, #{c2s_data := StateData,
                      event_type := cast,
@@ -250,7 +243,7 @@ handle_subscription_change(Acc, StateData, IJID, ISubscription, Presences) ->
                 {true, _} ->
                     ?LOG_DEBUG(#{what => become_available_to, roster_jid => To,
                                  acc => Acc, c2s_state => StateData}),
-                    ejabberd_router:route(From, To, Acc, P),
+                    mongoose_router:route(mongoose_acc:update(From, To, P, Acc)),
                     Available = sets:add_element(To, Presences#presences_state.available),
                     NewPresences = Presences#presences_state{subscriptions = Subs,
                                                              available = Available},
@@ -259,7 +252,7 @@ handle_subscription_change(Acc, StateData, IJID, ISubscription, Presences) ->
                     ?LOG_DEBUG(#{what => become_unavailable_to, roster_jid => To,
                                  acc => Acc, c2s_state => StateData}),
                     PU = presence_unavailable_stanza(),
-                    ejabberd_router:route(From, To, Acc, PU),
+                    mongoose_router:route(mongoose_acc:update(From, To, PU, Acc)),
                     Available = sets:del_element(To, Presences#presences_state.available),
                     NewPresences = Presences#presences_state{subscriptions = Subs,
                                                              available = Available},
@@ -303,7 +296,8 @@ process_presence_probe(Acc, Presences, FromJid, BareFromJid, ToJid) ->
         {true, _} ->
             route_probe(Acc, Presences, FromJid, ToJid);
         {false, true} ->
-            ejabberd_router:route(ToJid, FromJid, Acc, #xmlel{name = <<"presence">>}),
+            mongoose_router:route(
+                mongoose_acc:update(ToJid, FromJid, #xmlel{name = <<"presence">>}, Acc)),
             Acc;
         _ ->
             Acc
@@ -320,7 +314,7 @@ route_probe(Acc, Presences, FromJid, ToJid) ->
     %% Don't route a presence probe to oneself
     case jid:are_equal(FromJid, ToJid) of
         false ->
-            ejabberd_router:route(ToJid, FromJid, Acc2, Packet1),
+            mongoose_router:route(mongoose_acc:update(ToJid, FromJid, Packet1, Acc2)),
             Acc;
         true ->
             Acc2
@@ -390,8 +384,9 @@ presence_update_to_unavailable(Acc, _FromJid, _ToJid, Packet, StateData, Presenc
     Acc1 = ejabberd_sm:unset_presence(Acc, Sid, Jid, Status, Info),
     presence_broadcast(Acc1, Presences),
     NewPresences = Presences#presences_state{pres_last = undefined,
-                                   pres_timestamp = undefined},
-    mongoose_c2s_acc:to_acc(Acc1, state_mod, {?MODULE, NewPresences}).
+                                             pres_timestamp = undefined},
+    mongoose_c2s_acc:to_acc_many(Acc1, [{state_mod, {?MODULE, NewPresences}},
+                                        {set_priority, undefined}]).
 
 %% @doc User sends a directed presence packet
 -spec presence_track(
@@ -404,26 +399,26 @@ presence_track(Acc, FromJid, ToJid, Packet, StateData, unavailable) ->
     Presences = maybe_get_handler(StateData),
     process_presence_track_unavailable(Acc, FromJid, ToJid, Packet, Presences);
 presence_track(Acc, FromJid, ToJid, Packet, _, Type) when error =:= Type; probe =:= Type ->
-    ejabberd_router:route(FromJid, ToJid, Acc, Packet),
+    mongoose_router:route(mongoose_acc:update(FromJid, ToJid, Packet, Acc)),
     Acc;
 presence_track(Acc, FromJid, ToJid, Packet, _, Type) ->
     process_presence_track_subscription_and_route(Acc, FromJid, ToJid, Packet, Type).
 
 process_presence_track_available(Acc, FromJid, ToJid, Packet, Presences) ->
-    ejabberd_router:route(FromJid, ToJid, Acc, Packet),
+    mongoose_router:route(mongoose_acc:update(FromJid, ToJid, Packet, Acc)),
     Available = sets:add_element(ToJid, Presences#presences_state.available),
     NewPresences = Presences#presences_state{available = Available},
     mongoose_c2s_acc:to_acc(Acc, state_mod, {?MODULE, NewPresences}).
 
 process_presence_track_unavailable(Acc, FromJid, ToJid, Packet, Presences) ->
-    ejabberd_router:route(FromJid, ToJid, Acc, Packet),
+    mongoose_router:route(mongoose_acc:update(FromJid, ToJid, Packet, Acc)),
     Available = sets:del_element(ToJid, Presences#presences_state.available),
     NewPresences = Presences#presences_state{available = Available},
     mongoose_c2s_acc:to_acc(Acc, state_mod, {?MODULE, NewPresences}).
 
 process_presence_track_subscription_and_route(Acc, FromJid, ToJid, Packet, Type) ->
     Acc1 = mongoose_hooks:roster_out_subscription(Acc, FromJid, ToJid, Type),
-    ejabberd_router:route(jid:to_bare(FromJid), ToJid, Acc1, Packet),
+    mongoose_router:route(mongoose_acc:update(jid:to_bare(FromJid), ToJid, Packet, Acc1)),
     Acc1.
 
 -spec presence_broadcast_filtered(mongoose_acc:t(), term(), state()) -> ok.
@@ -444,7 +439,7 @@ presence_broadcast_filtered(Acc, _Reason = {shutdown, {replaced, Pid}}, #presenc
                                _ ->
                                    % Create the full JID for this resource
                                    ResourceJID = jid:replace_resource(FromJID, Resource),
-                                   ejabberd_router:route(FromJID, ResourceJID, Acc, Packet)
+                                   mongoose_router:route(mongoose_acc:update(FromJID, ResourceJID, Packet, Acc))
                            end
                        end,
     lists:foreach(RouteToResources, ResourcesPids),
@@ -452,7 +447,7 @@ presence_broadcast_filtered(Acc, _Reason = {shutdown, {replaced, Pid}}, #presenc
     RouteToAvailable = fun(ToJID, _) ->
                            case jid:are_bare_equal(FromJID, ToJID) of
                                true -> ok;  % Skip FromJID itself
-                               false -> ejabberd_router:route(FromJID, ToJID, Acc, Packet)
+                               false -> mongoose_router:route(mongoose_acc:update(FromJID, ToJID, Packet, Acc))
                            end
                        end,
     sets:fold(RouteToAvailable, undefined, Available);
@@ -461,8 +456,7 @@ presence_broadcast_filtered(Acc, _Reason, #presences_state{available = Available
 
 -spec presence_broadcast(mongoose_acc:t(), state()) -> ok.
 presence_broadcast(Acc, #presences_state{available = Available}) ->
-    {FromJID, _, Packet} = mongoose_acc:packet(Acc),
-    Route = fun(ToJID, _) -> ejabberd_router:route(FromJID, ToJID, Acc, Packet) end,
+    Route = fun(ToJID, _) -> mongoose_router:route(mongoose_acc:update(to_jid, ToJID, Acc)) end,
     sets:fold(Route, undefined, Available).
 
 -spec presence_update_to_available(
@@ -499,7 +493,7 @@ presence_broadcast_to_trusted(Acc, FromJid, Presences, Packet) ->
       fun(JID, _) ->
               case is_subscribed(Presences, JID, from) of
                   true ->
-                      ejabberd_router:route(FromJid, JID, Acc, Packet);
+                      mongoose_router:route(mongoose_acc:update(FromJid, JID, Packet, Acc));
                   _ ->
                       Acc
               end
@@ -522,7 +516,7 @@ resend_offline_messages(Acc, StateData) ->
 resend_offline_message(Acc0, FromJid, To, Acc, in) ->
     Packet = mongoose_acc:element(Acc),
     NewAcc = strip_c2s_fields(Acc),
-    ejabberd_router:route(FromJid, To, NewAcc, Packet),
+    mongoose_router:route(mongoose_acc:update(FromJid, To, Packet, NewAcc)),
     Acc0.
 
 -spec strip_c2s_fields(mongoose_acc:t()) -> mongoose_acc:t().
@@ -547,10 +541,10 @@ presence_broadcast_first(Acc0, FromJid, Packet, Presences, Pending) ->
         mongoose_acc:t(), jid:jid(), exml:element(), jid:jid(), subscriptions(), available()) ->
     available().
 notify_available_to_subscribers(Acc0, FromJid, Packet, JID, both, S) ->
-    ejabberd_router:route(FromJid, JID, Acc0, Packet),
+    mongoose_router:route(mongoose_acc:update(FromJid, JID, Packet, Acc0)),
     sets:add_element(JID, S);
 notify_available_to_subscribers(Acc0, FromJid, Packet, JID, from, S) ->
-    ejabberd_router:route(FromJid, JID, Acc0, Packet),
+    mongoose_router:route(mongoose_acc:update(FromJid, JID, Packet, Acc0)),
     sets:add_element(JID, S);
 notify_available_to_subscribers(_, _, _, _, _, S) ->
     S.
@@ -559,7 +553,7 @@ notify_available_to_subscribers(_, _, _, _, _, S) ->
 broadcast_probe(Acc, FromJid, Presences) ->
     Probe = presence_probe(),
     Fun = fun(ToJid, Sub) when both =:= Sub; to =:= Sub ->
-                  ejabberd_router:route(FromJid, ToJid, Acc, Probe);
+                  mongoose_router:route(mongoose_acc:update(FromJid, ToJid, Probe, Acc));
              (_, _) ->
                   ok
           end,
@@ -610,7 +604,7 @@ route_with_self_skip(FromJID, ToJID, Acc, Packet) ->
             % ToJID should be bare if self
             route_to_other_resources(FromJID, Acc, Packet);
         false ->
-            ejabberd_router:route(FromJID, ToJID, Acc, Packet)
+            mongoose_router:route(mongoose_acc:update(FromJID, ToJID, Packet, Acc))
     end.
 
 %% @doc Route packet to all user resources except the sender
@@ -621,7 +615,7 @@ route_to_other_resources(FromJID, Acc, Packet) ->
                       ResourceJID = jid:replace_resource(FromJID, Resource),
                       case jid:are_equal(FromJID, ResourceJID) of
                           true -> ok;  % Skip self
-                          false -> ejabberd_router:route(FromJID, ResourceJID, Acc, Packet)
+                          false -> mongoose_router:route(mongoose_acc:update(FromJID, ResourceJID, Packet, Acc))
                       end
                   end, Resources).
 
@@ -660,9 +654,11 @@ get_mod_state(StateData) ->
 -spec get_priority_from_presence(exml:element()) -> priority().
 get_priority_from_presence(PresencePacket) ->
     MaybePriority = exml_query:path(PresencePacket, [{element, <<"priority">>}, cdata], undefined),
-    case catch binary_to_integer(MaybePriority) of
-        P when is_integer(P), -128 =< P, P =< 127 -> P;
+    try binary_to_integer(MaybePriority) of
+        P when -128 =< P, P =< 127 -> P;
         _ -> 0
+    catch
+        _:_ -> 0
     end.
 
 -spec get_old_priority(state()) -> maybe_priority().
@@ -678,8 +674,8 @@ build_subs_and_pendings(HostType, Acc0, Jid) ->
     Acc1 = mongoose_hooks:roster_get_subscription_lists(HostType, Acc0, Jid),
     {Fs0, Ts0, Pending} = mongoose_acc:get(roster, subscription_lists, {[], [], []}, Acc1),
     BareJid = jid:to_bare(Jid),
-    Fs = maps:from_list([{jid:make(BJ), from} || BJ <- Fs0]),
-    Ts = maps:from_list([{jid:make(BJ), to} || BJ <- Ts0]),
+    Fs = #{jid:make(BJ) => from || BJ <- Fs0},
+    Ts = #{jid:make(BJ) => to || BJ <- Ts0},
     Subs = maps:merge_with(fun(_, _, _) -> both end, Fs, Ts),
     {Acc1, Subs#{BareJid => both}, Pending}.
 
@@ -691,7 +687,8 @@ update_priority(Acc, Priority, Packet, StateData) ->
     Sid = mongoose_c2s:get_sid(StateData),
     Jid = mongoose_c2s:get_jid(StateData),
     Info = mongoose_c2s:get_info(StateData),
-    ejabberd_sm:set_presence(Acc, Sid, Jid, Priority, Packet, Info).
+    Acc1 = ejabberd_sm:set_presence(Acc, Sid, Jid, Priority, Packet, Info),
+    mongoose_c2s_acc:to_acc(Acc1, set_priority, Priority).
 
 -spec am_i_subscribed_to_presence(jid:jid(), jid:jid(), state()) -> boolean().
 am_i_subscribed_to_presence(LJID, LBareJID, S) ->
@@ -737,9 +734,12 @@ is_available(#presences_state{available = Available}, Jid) ->
     sets:is_element(Jid, Available).
 
 -spec is_subscribed(state(), jid:jid(), subscription()) -> boolean().
-is_subscribed(#presences_state{subscriptions = Subs}, Jid, DesiredSub) ->
-    Sub = maps:get(Jid, Subs, '$imposible_status'),
-    both =:= Sub orelse DesiredSub =:= Sub.
+is_subscribed(#presences_state{subscriptions = Subscriptions}, Jid, DesiredSub) ->
+    case Subscriptions of
+        #{Jid := DesiredSub} -> true;
+        #{Jid := both} -> true;
+        _ -> false
+    end.
 
 -spec get_by_sub(state(), subscription()) -> subscriptions().
 get_by_sub(#presences_state{subscriptions = Subs}, DesiredStatus) ->
@@ -754,3 +754,17 @@ get(#presences_state{available = Value}, s_available) -> Value;
 get(#presences_state{pres_pri = Value}, priority) -> Value;
 get(#presences_state{pres_last = Value}, last) -> Value;
 get(#presences_state{pres_timestamp = Value}, timestamp) -> Value.
+
+-doc "Store presences state in Acc for later use by other modules (e.g. mod_pubsub)".
+-spec put_state_in_acc(mongoose_c2s:data(), mongoose_acc:t()) -> mongoose_acc:t().
+put_state_in_acc(C2SData, Acc) ->
+    case mongoose_c2s:get_mod_state(C2SData, ?MODULE) of
+        {ok, State} ->
+            mongoose_acc:set_permanent(?MODULE, state, State, Acc);
+        _ ->
+            Acc
+    end.
+
+-spec get_state_from_acc(mongoose_acc:t()) -> state() | undefined.
+get_state_from_acc(Acc) ->
+    mongoose_acc:get(?MODULE, state, undefined, Acc).

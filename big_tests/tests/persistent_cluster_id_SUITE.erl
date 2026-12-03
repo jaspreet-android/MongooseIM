@@ -70,7 +70,11 @@ group(_Groupname) ->
 
 init_per_group(rdbms, Config) ->
     case mongoose_helper:is_rdbms_enabled(host_type()) of
-        true -> Config;
+        true ->
+            %% The group restarts the application, so CETS tasks waiting on
+            %% RDBMS lose the process they monitor.
+            cth_error_report:expect({what, task_failed}),
+            Config;
         false -> {skip, require_rdbms}
     end;
 init_per_group(_, Config) ->
@@ -109,7 +113,7 @@ end_per_testcase(_TestCase, _Config) ->
 %%%===================================================================
 
 can_start_with_cluster_id_in_cets_only(_Config) ->
-    Toml = "[general]
+    Toml = <<"[general]
     hosts = [\"example.com\"]
     default_server_domain = \"example.com\"
     sm_backend = \"cets\"
@@ -117,7 +121,7 @@ can_start_with_cluster_id_in_cets_only(_Config) ->
     component_backend = \"cets\"
     [internal_databases.cets]
     backend = \"file\"
-    node_list_file = \"etc/cets_disco.txt\"",
+    node_list_file = \"etc/cets_disco.txt\"">>,
     ejabberd_node_utils:replace_config_file(Toml),
     ejabberd_node_utils:restart_application(mongooseim).
 

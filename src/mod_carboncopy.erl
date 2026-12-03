@@ -62,6 +62,8 @@
 
 -type direction() :: sent | received.
 
+-export_type([direction/0]).
+
 supported_features() -> [dynamic_domains].
 
 -spec is_carbon_copy(exml:element()) -> boolean().
@@ -292,11 +294,11 @@ is_bare_to(Direction, To, _PrioRes) ->
         _ -> false
     end.
 
+max_prio([]) ->
+    0;
 max_prio(PrioRes) ->
-    case catch lists:max(PrioRes) of
-        {Prio, _Res} -> Prio;
-        _ -> 0
-    end.
+    {Prio, _Res} = lists:max(PrioRes),
+    Prio.
 
 is_max_prio(Res, PrioRes) ->
     lists:member({max_prio(PrioRes), Res}, PrioRes).
@@ -326,7 +328,7 @@ send_copies(Acc, JID, To, Packet, Direction) ->
                                        resource => JID#jid.lresource, exml_packet => Packet}),
                           Sender = jid:to_bare(JID),
                           New = build_forward_packet(Acc, JID, Packet, Sender, Dest, Direction, Version),
-                          ejabberd_router:route(Sender, Dest, Acc, New)
+                          mongoose_router:route(mongoose_acc:update(Sender, Dest, New, Acc))
                   end, Targets).
 
 build_forward_packet(Acc, JID, Packet, Sender, Dest, Direction, Version) ->

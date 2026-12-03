@@ -10,7 +10,7 @@
 
 -include_lib("public_key/include/public_key.hrl").
 
--type cert() :: {ok, Cert::any()} | {bad_cert, bitstring()} | no_peer_cert.
+-type cert() :: {ok, Cert :: any()} | {bad_cert, bitstring()} | no_peer_cert.
 
 %% Options used for client-side and server-side TLS connections.
 %% All modules implementing this behaviour have to support the mandatory 'verify_mode' option.
@@ -21,10 +21,13 @@
                      certfile => string(),
                      cacertfile => string(),
                      ciphers => string(),
+                     client_renegotiation => boolean(), % server-only
                      dhfile => string(), % server-only
                      disconnect_on_failure => boolean(),
+                     keep_secrets => boolean(),
                      keyfile => string(),
                      password => string(),
+                     partial_chain => boolean(), % server-only
                      versions => [atom()],
                      server_name_indication => sni_options(), % client-only
                      early_data => boolean(),
@@ -52,10 +55,12 @@
 tcp_to_tls(Socket, Opts, client) ->
     TlsOpts = format_opts(Opts, client),
     inet:setopts(Socket, [{active, false}]),
+    % safe-ignore ssl:connect/3
     ssl:connect(Socket, TlsOpts, 5000);
 tcp_to_tls(Socket, Opts, server) ->
     TlsOpts = format_opts(Opts, server),
     inet:setopts(Socket, [{active, false}]),
+    % safe-ignore ssl:handshake/3
     ssl:handshake(Socket, TlsOpts, 5000).
 
 %% @doc Prepare SSL options for direct use of ssl:connect/2 (client side)
@@ -72,21 +77,33 @@ make_server_opts(Opts) ->
 %% local functions
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-format_opts(Opts, ClientOrServer) ->
-    SslOpts0 = maps:to_list(maps:with(ssl_option_keys(), Opts)),
-    SslOpts1 = verify_mode_opt(SslOpts0, Opts),
-    SslOpts2 = verify_fun_opt(SslOpts1, Opts),
-    SslOpts3 = hibernate_opt(SslOpts2, Opts),
-    SslOpts4 = session_tickets_opt(ClientOrServer, SslOpts3, Opts),
-    SslOpts5 = early_data_opt(ClientOrServer, SslOpts4, Opts),
-    SslOpts6 = maybe_use_system_certificates(SslOpts5, Opts),
-    case ClientOrServer of
-        client -> sni_opts(SslOpts6, Opts);
-        server -> fail_if_no_peer_cert_opt(SslOpts6, Opts)
-    end.
+format_opts(Opts, Mode) ->
+    SslOpts = maps:to_list(maps:with(ssl_option_keys(), Opts)),
+    lists:foldl(fun(Fun, Acc) -> Fun(Acc, Opts) end,
+                SslOpts,
+                [fun verify_mode_opt/2,
+                 fun verify_fun_opt/2,
+                 fun hibernate_opt/2,
+                 fun maybe_use_system_certificates/2,
+                 fun maybe_keep_secrets/2
+                 | mode_funs(Mode)]).
 
 ssl_option_keys() ->
     [certfile, cacertfile, ciphers, keyfile, password, versions, dhfile].
+
+mode_funs(client) ->
+    [fun sni_opts/2];
+mode_funs(server) ->
+    [fun client_renegotiation_opt/2,
+     fun partial_chain_opt/2,
+     fun session_tickets_opt/2,
+     fun early_data_opt/2,
+     fun fail_if_no_peer_cert_opt/2].
+
+client_renegotiation_opt(Opts, #{client_renegotiation := Value}) ->
+    [{client_renegotiation, Value} | Opts];
+client_renegotiation_opt(Opts, #{}) ->
+    Opts.
 
 %% Use CA certificates provided by the OS when `verify_mode` is peer
 %% or selfsigned_peer and `cacertfile` was not set
@@ -97,6 +114,39 @@ maybe_use_system_certificates(Opts, #{verify_mode := Mode})
     [{cacerts, public_key:cacerts_get()} | Opts];
 maybe_use_system_certificates(Opts, #{}) ->
     Opts.
+
+maybe_keep_secrets(Opts, #{keep_secrets := true}) ->
+    case os:getenv("SSLKEYLOGFILE") of
+        false -> Opts;
+        Value -> [{keep_secrets, {keylog, keylog_fun(Value)}} | Opts]
+    end;
+maybe_keep_secrets(Opts, #{}) ->
+    Opts.
+
+keylog_fun(Filename) ->
+    fun(#{items := Items}) ->
+        file:write_file(Filename, [[I, "\n"] || I <- Items], [append])
+    end.
+
+%% When enabled, allow CA certificates from cacertfile to be trust anchors
+%% even if they are not self-signed.
+partial_chain_opt(Opts, #{partial_chain := true, cacertfile := CACertFile, verify_mode := Mode})
+  when Mode =:= peer; Mode =:= selfsigned_peer ->
+    [{partial_chain, fun(Chain) -> find_partial_chain(Chain, CACertFile) end} | Opts];
+partial_chain_opt(Opts, #{}) ->
+    Opts.
+
+find_partial_chain(Chain, CACertFile) ->
+    PemCache = ssl_pem_cache:name(normal),
+    FileNameBin = unicode:characters_to_binary(CACertFile, utf8, file:native_name_encoding()),
+    maybe
+        {ok, PemEntries} ?= ssl_manager:cache_pem_file(FileNameBin, PemCache),
+        CACerts = #{DerCert => [] || {'Certificate', DerCert, not_encrypted} <- PemEntries},
+        {value, TrustedDerCert} ?= lists:search(fun(DerCert) -> maps:is_key(DerCert, CACerts) end, Chain),
+        {trusted_ca, TrustedDerCert}
+    else
+        _ -> unknown_ca
+    end.
 
 %% accept empty peer certificate if explicitly requested not to fail
 fail_if_no_peer_cert_opt(Opts, #{disconnect_on_failure := false}) ->
@@ -122,14 +172,14 @@ hibernate_opt(Opts, #{hibernate_after := Timeout}) ->
 hibernate_opt(Opts, #{}) ->
     Opts.
 
-session_tickets_opt(server, SslOpts, _Opts = #{session_tickets := stateless}) ->
+session_tickets_opt(SslOpts, _Opts = #{session_tickets := stateless}) ->
     [{session_tickets, stateless} | SslOpts];
-session_tickets_opt(_ClientOrServer, SslOpts, _Opts) ->
+session_tickets_opt(SslOpts, _Opts) ->
     SslOpts.
 
-early_data_opt(server, SslOpts, #{early_data := true}) ->
+early_data_opt(SslOpts, #{early_data := true}) ->
     [{early_data, enabled} | SslOpts];
-early_data_opt(_ClientOrServer, SslOpts, _Opts) ->
+early_data_opt(SslOpts, _Opts) ->
     SslOpts.
 
 %% This function translates TLS options to the function

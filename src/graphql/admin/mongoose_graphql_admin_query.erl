@@ -9,6 +9,8 @@
 
 execute(_Ctx, _Obj, <<"account">>, _Args) ->
     {ok, account};
+execute(_Ctx, _Obj, <<"blocklist">>, _Args) ->
+    {ok, blocklist};
 execute(_Ctx, _Obj, <<"checkAuth">>, _Args) ->
     {ok, admin};
 execute(_Ctx, _Obj, <<"domain">>, _Args) ->
@@ -29,12 +31,16 @@ execute(_Ctx, _Obj, <<"muc_light">>, _Args) ->
     {ok, muc_light};
 execute(_Ctx, _Obj, <<"private">>, _Args) ->
     {ok, private};
+execute(_Ctx, _Obj, <<"pep">>, _Args) ->
+    {ok, pep};
 execute(_Ctx, _Obj, <<"roster">>, _Args) ->
     {ok, roster};
 execute(_Ctx, _Obj, <<"server">>, _Args) ->
     {ok, server};
 execute(_Ctx, _Obj, <<"session">>, _Args) ->
     {ok, session};
+execute(_Ctx, _Obj, <<"broadcast">>, _Args) ->
+    {ok, broadcast};
 execute(_Ctx, _Obj, <<"stanza">>, _Args) ->
     {ok, #{}};
 execute(_Ctx, _Obj, <<"stat">>, _Args) ->

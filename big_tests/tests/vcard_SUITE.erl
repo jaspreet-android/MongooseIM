@@ -32,6 +32,7 @@
 -include_lib("escalus/include/escalus_xmlns.hrl").
 -include_lib("escalus/include/escalus.hrl").
 -include_lib("exml/include/exml.hrl").
+-include_lib("kernel/include/logger.hrl").
 
 %% Element CData
 -define(EL(Element, Name), exml_query:path(Element, [{element, Name}])).
@@ -276,18 +277,8 @@ user_doesnt_exist(Config) ->
       fun(Client) ->
               Domain = domain(),
               BadJID = <<"nonexistent@", Domain/binary>>,
-              Res = escalus:send_and_wait(Client,
-                        escalus_stanza:vcard_request(BadJID)),
-          case
-          escalus_pred:is_error(<<"cancel">>,
-              <<"item-not-found">>,
-              Res) of
-              true ->
-                  ok;
-              _ ->
-                  [] = Res#xmlel.children,
-                  ct:comment("empty result instead of error")
-          end
+              Res = escalus:send_and_wait(Client, escalus_stanza:vcard_request(BadJID)),
+              escalus:assert(is_error, [<<"cancel">>, <<"item-not-found">>], Res)
       end).
 
 update_other_card(Config) ->
@@ -324,8 +315,11 @@ retrieve_others_card(Config) ->
               %% respond on behalf of the requestor and not forward the IQ to
               %% the requestee's connected resource.
 
-              Res2 = (catch escalus:wait_for_stanza(OtherClient)),
-              escalus:assert(stanza_timeout, Res2)
+              try escalus:wait_for_stanza(OtherClient) of
+                  Stanza -> ct:fail({unexpected_stanza, Stanza})
+              catch
+                  error:timeout_when_waiting_for_stanza -> ok
+              end
       end).
 
 server_vcard(Config) ->
@@ -981,12 +975,7 @@ search_not_allowed(Config) ->
               Res = escalus:send_and_wait(Client,
                            escalus_stanza:search_iq(DirJID,
                                escalus_stanza:search_fields(Fields))),
-              escalus:assert(fun(Packet) ->
-                                     escalus_pred:is_error(<<"cancel">>, <<"service-unavailable">>, Packet)
-                                     orelse
-                                     %% A case for dynamic domains
-                                     escalus_pred:is_error(<<"cancel">>, <<"remote-server-not-found">>, Packet)
-                             end, [], Res)
+              escalus:assert(is_error, [<<"cancel">>, <<"service-unavailable">>], Res)
       end).
 
 %% disco#items to no.search.domain doesn't say vjud.no.search.domain exists
@@ -1128,7 +1117,8 @@ get_jid_record(JID) ->
     jid:make_bare(User, Server).
 
 vcard_rpc(JID, Stanza) ->
-    Res = rpc(mim(), ejabberd_router, route, [JID, JID, Stanza]),
+    Acc = rpc(mim(), mongoose_acc, new, [JID, JID, Stanza, ?LOCATION]),
+    Res = rpc(mim(), mongoose_router, route, [Acc]),
     case Res of
         #{stanza := #{type := <<"set">>}} ->
             ok;

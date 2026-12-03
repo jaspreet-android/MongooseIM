@@ -1,4 +1,5 @@
 -module(mongoose_metrics_api).
+
 -export([get_metrics/1,
          get_metrics_as_dicts/2,
          get_cluster_metrics_as_dicts/3]).
@@ -6,70 +7,81 @@
 -include("mongoose_logger.hrl").
 -include("mongoose.hrl").
 
--type name() :: [atom() | integer()].
--type key() :: atom().
--type metric_result() ::
-    {ok, #{binary() => binary() | non_neg_integer()}}.
--type dict_result() :: #{binary() => binary() | non_neg_integer()}.
--type metric_dict_result() ::
-    {ok, #{binary() => binary() | [dict_result()]}}.
--type metric_node_dict_result() ::
-    {ok, #{binary() => binary() | [metric_dict_result()]}}
-    | {error, binary()}.
+-type name() :: [binary()].
+-type key() :: binary().
+%% Binary-keyed maps; list elements are wrapped as {ok, Value} | {error, Reason}
+-type result_map() :: #{binary() => term()}.
+-type metric_result() :: {ok, result_map()} | {error, atom()}.
+-type metric_dict_result() :: {ok, result_map()}.
+-type metric_node_dict_result() :: {ok, result_map()} | {metric_get_failed, node(), binary()}.
 
 -spec get_metrics(Name :: name()) -> {ok, [metric_result()]}.
 get_metrics(Name) ->
-    PrepName = prepare_host_types(Name),
-    Values = mongoose_instrument_exometer:get_metric_values(PrepName),
-    {ok, lists:map(fun make_metric_result/1, Values)}.
+    {ok, lists:map(fun make_metric_result/1, get_metric_values(Name))}.
 
 -spec get_metrics_as_dicts(Name :: name(), Keys :: [key()]) ->
     {ok, [metric_dict_result()]}.
 get_metrics_as_dicts(Name, Keys) ->
-    PrepName = prepare_host_types(Name),
-    Values = mongoose_instrument_exometer:get_metric_values(PrepName),
-    {ok, [make_metric_dict_result(V, Keys) || V <- Values]}.
+    {ok, [make_metric_dict_result(V, Keys) || V <- get_metric_values(Name)]}.
 
+%% An empty list of nodes means all nodes of the cluster
 -spec get_cluster_metrics_as_dicts(Name :: name(), Keys :: [key()],
                                    Nodes :: [node()]) ->
     {ok, [metric_node_dict_result()]}.
 get_cluster_metrics_as_dicts(Name, Keys, Nodes) ->
-    PrepName = prepare_host_types(Name),
     Nodes2 = prepare_nodes_arg(Nodes),
-    F = fun(Node) ->
-            case rpc:call(Node, mongoose_instrument_exometer, get_metric_values, [PrepName]) of
-            {badrpc, Reason} ->
-                [{[error, Reason], []}];
-            Result ->
-                Result
-            end
-        end,
-    Results = mongoose_lib:pmap(F, Nodes2),
+    Results = get_node_values(prepare_name(Name), Nodes2),
     {ok, [make_node_result(Node, Result, Keys)
           || {Node, Result} <- lists:zip(Nodes2, Results)]}.
 
-make_node_result(Node, {ok, Values}, Keys) ->
+%% A name that cannot match any metric is not passed on to exometer
+get_metric_values(Name) ->
+    case prepare_name(Name) of
+        {ok, PrepName} ->
+            mongoose_instrument_exometer:get_metric_values(PrepName);
+        error ->
+            []
+    end.
+
+get_node_values({ok, PrepName}, Nodes) ->
+    F = fun(Node) -> rpc:call(Node, mongoose_instrument_exometer, get_metric_values, [PrepName]) end,
+    mongoose_lib:pmap(F, Nodes);
+get_node_values(error, Nodes) ->
+    [{ok, []} || _Node <- Nodes].
+
+make_node_result(Node, {ok, Values}, Keys) when is_list(Values) ->
     {ok, #{<<"node">> => Node,
            <<"result">> => [make_metric_dict_result(V, Keys) || V <- Values]}};
+make_node_result(Node, {ok, {badrpc, nodedown}}, _Keys) ->
+    {metric_get_failed, Node, <<"Node is down">>};
 make_node_result(Node, Other, _Keys) ->
     ?LOG_ERROR(#{what => metric_get_failed,
                  remote_node => Node, reason => Other}),
-    {error, <<"Failed to get metrics">>}.
+    {metric_get_failed, Node, <<"Failed to get metrics">>}.
 
 filter_keys(Dict, []) ->
     Dict;
 filter_keys(Dict, Keys) ->
-    [KV || KV = {Key, _} <- Dict, lists:member(Key, Keys)].
+    [KV || KV = {Key, _} <- Dict, lists:member(key_to_binary(Key), Keys)].
+
+%% Datapoint keys are atoms (e.g. count) or integers (e.g. histogram percentile 50)
+key_to_binary(Key) when is_atom(Key) ->
+    atom_to_binary(Key);
+key_to_binary(Key) when is_integer(Key) ->
+    integer_to_binary(Key).
 
 prepare_nodes_arg([]) ->
-    [node()|nodes()];
+    [node() | nodes()];
 prepare_nodes_arg(Nodes) ->
     Nodes.
 
 make_metric_result({Name, Dict}) ->
-    PreparedName = format_name(Name),
-    Map = format_dict(Dict),
-    {ok, Map#{<<"name">> => PreparedName}}.
+    case format_dict(Dict) of
+        {error, Reason} ->
+            {error, Reason};
+        Map ->
+            {ok, Map#{~"name" => format_name(Name)}}
+    end.
 
 make_metric_dict_result({Name, Dict}, Keys) ->
     PreparedName = format_name(Name),
@@ -98,16 +110,9 @@ format_dict2(#{value := _} = Dict) ->
     format_gauge(Dict);
 format_dict2(#{median := _} = Dict) ->
     format_histogram(Dict);
-format_dict2(#{connections := _, recv_cnt := _} = Dict) ->
-    format_merged_inet_stats(Dict);
-format_dict2(#{processes_used := _} = Dict) ->
-    format_vm_stats_memory(Dict);
-format_dict2(#{port_count := _} = Dict) ->
-    format_vm_system_info(Dict);
-format_dict2(#{fsm := _, regular := _} = Dict) ->
-    format_probe_queues(Dict);
-format_dict2(#{recv_cnt := _, workers := _} = Dict) ->
-    format_rdbms_stats(Dict).
+format_dict2(Dict) ->
+    ?LOG_ERROR(#{what => unknown_metric_type, dict => Dict}),
+    {error, unknown_metric_type}.
 
 format_spiral(#{one := One, count := Count}) ->
     #{<<"type">> => <<"spiral">>, <<"one">> => One, <<"count">> => Count}.
@@ -126,50 +131,28 @@ format_histogram(#{n := N, mean := Mean, min := Min, max := Max, median := Media
       <<"p50">> => P50, <<"p75">> => P75, <<"p90">> => P90, <<"p95">> => P95,
       <<"p99">> => P99, <<"p999">> => P999}.
 
-format_merged_inet_stats(#{connections := Cons,
-                           recv_cnt := RCnt, recv_max := RMax, recv_oct := ROct,
-                           send_cnt := SCnt, send_max := SMax, send_oct := SOct,
-                           send_pend := SPend}) ->
-    %% Metrics from a pool of connections
-    #{<<"type">> => <<"merged_inet_stats">>, <<"connections">> => Cons,
-      <<"recv_cnt">> => RCnt, <<"recv_max">> => RMax, <<"recv_oct">> => ROct,
-      <<"send_cnt">> => SCnt, <<"send_max">> => SMax, <<"send_oct">> => SOct,
-      <<"send_pend">> => SPend}.
+%% Host types are normalized binaries; metric/module segments become existing atoms.
+%% A segment that is neither cannot be a part of any metric name.
+-spec prepare_name(name()) -> {ok, [binary() | atom()]} | error.
+prepare_name(Segments) ->
+    prepare_name(Segments, []).
 
-format_rdbms_stats(#{recv_cnt := RCnt, recv_max := RMax, recv_oct := ROct,
-                     send_cnt := SCnt, send_max := SMax, send_oct := SOct,
-                     send_pend := SPend, workers := Workers}) ->
-    #{<<"type">> => <<"rdbms_stats">>, <<"workers">> => Workers,
-      <<"recv_cnt">> => RCnt, <<"recv_max">> => RMax, <<"recv_oct">> => ROct,
-      <<"send_cnt">> => SCnt, <<"send_max">> => SMax, <<"send_oct">> => SOct,
-      <<"send_pend">> => SPend}.
+prepare_name([], Acc) ->
+    {ok, lists:reverse(Acc)};
+prepare_name([Segment | Rest], Acc) ->
+    case prepare_name_segment(Segment) of
+        {ok, PreparedSegment} ->
+            prepare_name(Rest, [PreparedSegment | Acc]);
+        error ->
+            error
+    end.
 
-format_vm_stats_memory(#{total := Total, processes_used := P,
-                         atom_used := A, binary := B, ets := E, system := S}) ->
-    #{<<"type">> => <<"vm_stats_memory">>,
-      <<"total">> => Total, <<"processes_used">> => P, <<"atom_used">> => A,
-      <<"binary">> => B, <<"ets">> => E, <<"system">> => S}.
-
-format_vm_system_info(#{port_count := PortCount, port_limit := PortLimit,
-                        process_count := ProcessCount, process_limit := ProcessLimit,
-                        ets_limit := EtsLimit}) ->
-    #{<<"type">> => <<"vm_system_info">>,
-      <<"port_count">> => PortCount, <<"port_limit">> => PortLimit,
-      <<"process_count">> => ProcessCount, <<"process_limit">> => ProcessLimit,
-      <<"ets_limit">> => EtsLimit}.
-
-format_probe_queues(#{fsm := FSM, regular := Regular, total := Total}) ->
-    #{<<"type">> => <<"probe_queues">>,
-      <<"fsm">> => FSM, <<"regular">> => Regular, <<"total">> => Total}.
-
-prepare_host_types(Name) ->
-    lists:map(
-        fun(Ele) ->
-            case lists:member(atom_to_binary(Ele), ?ALL_HOST_TYPES) of
-                true ->
-                    binary:replace(atom_to_binary(Ele), <<" ">>, <<"_">>);
-                false ->
-                    Ele
+prepare_name_segment(S) ->
+    case lists:member(S, ?ALL_HOST_TYPES) of
+        true ->
+            {ok, binary:replace(S, <<" ">>, <<"_">>, [global])};
+        false ->
+            try {ok, binary_to_existing_atom(S)}
+            catch error:badarg -> error
             end
-        end,
-    Name).
+    end.

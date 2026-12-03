@@ -34,7 +34,7 @@
 -export([maybe_store_message/3, reroute_messages/3]).
 -export([bounce_queue_size/0]).
 %% mongoose_instrument_probe callback
--export([probe/2]).
+-export([probe/3]).
 
 -ignore_xref([bounce_queue_size/0, start_link/0]).
 
@@ -68,9 +68,9 @@ instrumentation(_HostType) ->
     [{?GLOBAL_DISTRIB_BOUNCE_QUEUE_SIZE, #{}, #{probe => #{module => ?MODULE},
                                                 metrics => #{size => gauge}}}].
 
--spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels()) ->
+-spec probe(mongoose_instrument:event_name(), mongoose_instrument:labels(), mongoose_instrument:extra()) ->
     mongoose_instrument:measurements().
-probe(?GLOBAL_DISTRIB_BOUNCE_QUEUE_SIZE, #{}) ->
+probe(?GLOBAL_DISTRIB_BOUNCE_QUEUE_SIZE, #{}, _Extra) ->
     #{size => bounce_queue_size()}.
 
 -spec start_link() -> {ok, pid()} | {error, any()}.
@@ -180,7 +180,7 @@ bounce_queue_size() ->
                              any().
 reroute_message(TargetHost, {From, To, Acc0, Packet}) ->
     Acc = mod_global_distrib:put_metadata(Acc0, target_host_override, TargetHost),
-    ejabberd_router:route(From, To, Acc, Packet).
+    mongoose_router:route(mongoose_acc:update(From, To, Packet, Acc)).
 
 add_index(ResendAt, {From, To, _Acc, _Packet} = FPacket) ->
     Key = get_index_key(From, To),
@@ -203,6 +203,7 @@ do_insert_in_store(ResendAt, FPacket) ->
 
 -spec resend_messages(Now :: integer()) -> ok.
 resend_messages(Now) ->
+    % safe-ignore ets:first/1
     case ets:first(?MESSAGE_STORE) of
         Key when is_integer(Key) andalso Key < Now ->
             case ets:take(?MESSAGE_STORE, Key) of

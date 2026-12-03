@@ -1,10 +1,10 @@
 # MongooseIM Documentation
 
 [![GitHub release](https://img.shields.io/github/release/esl/MongooseIM.svg)](https://github.com/esl/MongooseIM/releases)
-[![CircleCI](https://dl.circleci.com/status-badge/img/gh/esl/MongooseIM/tree/rel-6.5.svg?style=shield)](https://app.circleci.com/pipelines/github/esl/MongooseIM?branch=rel-6.5)
-[![Codecov](https://codecov.io/gh/esl/MongooseIM/branch/rel-6.5/graph/badge.svg)](https://app.codecov.io/gh/esl/MongooseIM/tree/rel-6.5)
-[![GitHub Actions](https://github.com/esl/MongooseIM/actions/workflows/ci.yml/badge.svg?branch=rel-6.5)](https://github.com/esl/MongooseIM/actions/workflows/ci.yml?query=branch%3Arel-6.5)
-[![Coveralls](https://coveralls.io/repos/github/esl/MongooseIM/badge.svg?branch=rel-6.5)](https://coveralls.io/github/esl/MongooseIM?branch=rel-6.5)
+[![CircleCI](https://dl.circleci.com/status-badge/img/gh/esl/MongooseIM/tree/rel-6.11.svg?style=shield)](https://app.circleci.com/pipelines/github/esl/MongooseIM?branch=rel-6.11)
+[![Codecov](https://codecov.io/gh/esl/MongooseIM/branch/rel-6.11/graph/badge.svg)](https://app.codecov.io/gh/esl/MongooseIM/tree/rel-6.11)
+[![GitHub Actions](https://github.com/esl/MongooseIM/actions/workflows/ci.yml/badge.svg?branch=rel-6.11)](https://github.com/esl/MongooseIM/actions/workflows/ci.yml?query=branch%3Arel-6.11)
+[![Coveralls](https://coveralls.io/repos/github/esl/MongooseIM/badge.svg?branch=rel-6.11)](https://coveralls.io/github/esl/MongooseIM?branch=rel-6.11)
 
 * Home: [https://github.com/esl/MongooseIM](https://github.com/esl/MongooseIM)
 * Product page: [https://www.erlang-solutions.com/products/mongooseim.html](https://www.erlang-solutions.com/products/mongooseim.html)
@@ -39,7 +39,6 @@ We offer a set of additional server-side components:
 * Test suite is written with the help of these useful tools:
     * [escalus](https://github.com/esl/escalus): an XMPP client for Erlang
     * [amoc](https://github.com/esl/amoc): a load testing tool
-* [MongooseICE](https://github.com/esl/MongooseICE): is a STUN and TURN server written for traversing NATs and relaying streams
 * [MongoosePush](https://github.com/esl/MongoosePush): is a flexible push notification server with APNS and FCM support
 
 ### Client-side components
@@ -58,9 +57,9 @@ We offer a set of additional server-side components:
 
 For a quick start just download:
 
-* The [pre-built packages](https://github.com/esl/MongooseIM/releases/latest) that suit your platform (Ubuntu, Debian, CentOS compatible: AlmaLinux and Rocky Linux)
-* The [Docker image](https://hub.docker.com/r/erlangsolutions/mongooseim/) ([source code repository](https://github.com/esl/mongooseim-docker))
-* The [Helm chart](https://artifacthub.io/packages/helm/mongoose/mongooseim) ([source code repository](https://github.com/esl/MongooseHelm))
+* The [pre-built packages](https://trymongoose.im/downloads#packages) that suit your platform (Ubuntu, Debian, CentOS compatible: AlmaLinux and Rocky Linux)
+* The [Docker image](https://trymongoose.im/downloads#docker)
+* The [Helm chart](https://trymongoose.im/downloads#helm)
 
 See the [installation guide](getting-started/Installation.md) for more details.
 
@@ -80,6 +79,13 @@ Check out our test results:
 See the documentation for the latest releases:
 
 * [Master](https://esl.github.io/MongooseDocs/latest/)
+* [6.11.0](https://esl.github.io/MongooseDocs/6.11.0/)
+* [6.10.0](https://esl.github.io/MongooseDocs/6.10.0/)
+* [6.9.0](https://esl.github.io/MongooseDocs/6.9.0/)
+* [6.8.1](https://esl.github.io/MongooseDocs/6.8.1/)
+* [6.8.0](https://esl.github.io/MongooseDocs/6.8.0/)
+* [6.7.0](https://esl.github.io/MongooseDocs/6.7.0/)
+* [6.6.0](https://esl.github.io/MongooseDocs/6.6.0/)
 * [6.5.0](https://esl.github.io/MongooseDocs/6.5.0/)
 * [6.4.0](https://esl.github.io/MongooseDocs/6.4.0/)
 * [6.3.3](https://esl.github.io/MongooseDocs/6.3.3/)

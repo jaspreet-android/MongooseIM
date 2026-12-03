@@ -7,6 +7,7 @@
 -import(distributed_helper, [subhost_pattern/1]).
 -import(domain_helper, [domain/0]).
 -import(config_parser_helper, [config/2]).
+-import(push_helper, [notification_el/1]).
 
 %%--------------------------------------------------------------------
 %% Suite configuration
@@ -21,11 +22,12 @@ all() ->
     ].
 
 groups() ->
-    G = [
+    [
          {disco, [], [has_disco_identity]},
          {allocate, [], [allocate_basic_node]},
          {pubsub_publish, [], [
                                publish_fails_with_invalid_item,
+                               publish_fails_when_missing_mandatory_fields,
                                publish_fails_with_no_options,
                                publish_succeeds_with_valid_options,
                                push_node_can_be_configured_to_whitelist_publishers
@@ -35,8 +37,7 @@ groups() ->
                                     rest_service_gets_correct_payload_v2,
                                     rest_service_gets_correct_payload_silent_v2
                                    ]}
-        ],
-    ct_helper:repeat_all_until_all_ok(G).
+    ].
 
 suite() ->
     escalus:suite().
@@ -72,6 +73,7 @@ end_per_group(_, Config) ->
     Config.
 
 init_per_testcase(CaseName, Config) ->
+    expect_errors(CaseName),
     MongoosePushMockPort = setup_mock_rest(),
 
     %% Start HTTP pool
@@ -82,6 +84,10 @@ init_per_testcase(CaseName, Config) ->
                   #{opts => PoolOpts, conn_opts => ConnOpts}),
     [{ok, _Pid}] = rpc(mongoose_wpool, start_configured_pools, [[Pool]]),
     escalus:init_per_testcase(CaseName, Config).
+
+expect_errors(publish_fails_when_missing_mandatory_fields) ->
+    cth_error_report:expect({what, make_notification_failed}, 1);
+expect_errors(_) -> ok.
 
 end_per_testcase(CaseName, Config) ->
     rpc(mongoose_wpool, stop, [http, global, mongoose_push_http]),
@@ -128,16 +134,40 @@ publish_fails_with_invalid_item(Config) ->
                 #xmlel{name = <<"invalid-item">>,
                        attrs = #{<<"xmlns">> => ?NS_PUSH}},
 
-            Options = [
-                {<<"device_id">>, <<"sometoken">>},
-                {<<"service">>, <<"apns">>}
+            PublishOptions = [
+                              {<<"device_id">>, <<"sometoken">>},
+                              {<<"service">>, <<"apns">>}
+                             ],
+            Opts = [{with_payload, Item},
+                    {expected_error_type, {<<"modify">>, <<"bad-request">>}}],
+            pubsub_tools:publish_with_options(Alice, <<"itemid">>, Node, Opts, PublishOptions),
+
+            ok
+
+        end).
+
+publish_fails_when_missing_mandatory_fields(Config) ->
+    escalus:story(
+        Config, [{alice, 1}],
+        fun(Alice) ->
+            Node = push_pubsub_node(),
+            pubsub_tools:create_node(Alice, Node, [{type, <<"push">>}]),
+
+            ContentFields = [
+                {<<"message-count">>, <<"1">>},
+                %% last-message-sender is mandatory for non-silent notifications
+                % {<<"last-message-sender">>, <<"senderId">>},
+                {<<"last-message-body">>, <<"message body">>}
             ],
 
-            Publish = escalus_pubsub_stanza:publish_with_options(Alice, <<"itemid">>, Item,
-                                                                 <<"id">>, Node, Options),
-            escalus:send(Alice, Publish),
-            escalus:assert(is_error, [<<"modify">>, <<"bad-request">>],
-                           escalus:wait_for_stanza(Alice)),
+            PublishOptions = [
+                              {<<"device_id">>, <<"sometoken">>},
+                              {<<"service">>, <<"apns">>}
+                             ],
+
+            Opts = [{with_payload, notification_el(ContentFields)},
+                    {expected_error_type, {<<"modify">>, <<"bad-request">>}}],
+            pubsub_tools:publish_with_options(Alice, <<"itemid">>, Node, Opts, PublishOptions),
 
             ok
 
@@ -156,15 +186,9 @@ publish_fails_with_no_options(Config) ->
                 {<<"last-message-body">>, <<"message body">>}
             ],
 
-            Item =
-                #xmlel{name = <<"notification">>,
-                       attrs = #{<<"xmlns">> => ?NS_PUSH},
-                       children = push_helper:maybe_form(ContentFields, ?PUSH_FORM_TYPE)},
-
-            Publish = escalus_pubsub_stanza:publish(Alice, <<"itemid">>, Item, <<"id">>, Node),
-            escalus:send(Alice, Publish),
-            escalus:assert(is_error, [<<"cancel">>, <<"conflict">>],
-                           escalus:wait_for_stanza(Alice)),
+            Opts = [{with_payload, notification_el(ContentFields)},
+                    {expected_error_type, {<<"cancel">>, <<"conflict">>}}],
+            pubsub_tools:publish(Alice, <<"itemid">>, Node, Opts),
 
             ok
 
@@ -188,9 +212,8 @@ publish_succeeds_with_valid_options(Config) ->
                 {<<"service">>, <<"apns">>}
             ],
 
-            PublishIQ = publish_iq(Alice, Node, Content, Options),
-            escalus:send(Alice, PublishIQ),
-            escalus:assert(is_iq_result, escalus:wait_for_stanza(Alice)),
+            pubsub_tools:publish_with_options(Alice, <<"itemid">>, Node,
+                                              [{with_payload, notification_el(Content)}], Options),
 
             ok
 
@@ -207,8 +230,8 @@ push_node_can_be_configured_to_whitelist_publishers(Config) ->
                                                    {config, Configuration}]),
 
             ActiveConfig = pubsub_tools:get_configuration(Alice, Node, []),
-            ?assertMatch({_, _, <<"whitelist">>}, lists:keyfind(<<"pubsub#access_model">>, 1, ActiveConfig)),
-            ?assertMatch({_, _, <<"publishers">>}, lists:keyfind(<<"pubsub#publish_model">>, 1, ActiveConfig)),
+            ?assertMatch({_, <<"whitelist">>}, lists:keyfind(<<"pubsub#access_model">>, 1, ActiveConfig)),
+            ?assertMatch({_, <<"publishers">>}, lists:keyfind(<<"pubsub#publish_model">>, 1, ActiveConfig)),
 
             Content = [
                 {<<"message-count">>, <<"1">>},
@@ -221,10 +244,9 @@ push_node_can_be_configured_to_whitelist_publishers(Config) ->
                 {<<"service">>, <<"apns">>}
             ],
 
-            PublishIQ = publish_iq(Bob, Node, Content, Options),
-            escalus:send(Bob, PublishIQ),
-            escalus:assert(is_error, [<<"auth">>, <<"forbidden">>],
-                           escalus:wait_for_stanza(Bob)),
+            Opts = [{with_payload, notification_el(Content)},
+                    {expected_error_type, {<<"auth">>, <<"forbidden">>}}],
+            pubsub_tools:publish_with_options(Bob, <<"itemid">>, Node, Opts, Options),
 
 
             ok
@@ -321,9 +343,8 @@ rest_service_gets_correct_payload_silent_v2(Config) ->
 %%--------------------------------------------------------------------
 
 send_notification(User, Node, Notification, Options) ->
-    PublishIQ = publish_iq(User, Node, Notification, Options),
-    escalus:send(User, PublishIQ),
-    escalus:assert(is_iq_result, escalus:wait_for_stanza(User)).
+    pubsub_tools:publish_with_options(User, <<"itemid">>, Node,
+                                      [{with_payload, notification_el(Notification)}], Options).
 
 get_mocked_request() ->
     {Req, BodyRaw} = next_rest_req(),
@@ -354,25 +375,6 @@ setup_pubsub(User) ->
     Node.
 
 %% ----------------------------------
-%% Stanzas
-%% ----------------------------------
-
-publish_iq(Client, Node, Content, Options) ->
-    Item =
-        #xmlel{name = <<"notification">>,
-               attrs = #{<<"xmlns">> => ?NS_PUSH},
-               children = push_helper:maybe_form(Content, ?PUSH_FORM_TYPE)},
-    OptionsEl =
-        #xmlel{name = <<"publish-options">>,
-               children = push_helper:maybe_form(Options, ?NS_PUBSUB_PUB_OPTIONS)},
-
-    Publish = escalus_pubsub_stanza:publish(Client, <<"itemid">>, Item, <<"id">>, Node),
-    #xmlel{children = [#xmlel{} = PubsubEl]} = Publish,
-    NewPubsubEl = PubsubEl#xmlel{children = PubsubEl#xmlel.children ++ [OptionsEl]},
-    Publish#xmlel{children = [NewPubsubEl]}.
-
-
-%% ----------------------------------
 %% Other helpers
 %% ----------------------------------
 
@@ -390,9 +392,7 @@ parse_form(Fields) when is_list(Fields) ->
 
 -spec rpc(M :: atom(), F :: atom(), A :: [term()]) -> term().
 rpc(M, F, A) ->
-    Node = ct:get_config({hosts, mim, node}),
-    Cookie = escalus_ct:get_config(ejabberd_cookie),
-    escalus_rpc:call(Node, M, F, A, 10000, Cookie).
+    distributed_helper:rpc(distributed_helper:mim(), M, F, A).
 
 bare_jid(JIDOrClient) ->
     ShortJID = escalus_client:short_jid(JIDOrClient),
@@ -428,7 +428,7 @@ pubsub_host(Host) ->
 
 %% Module config
 required_modules(APIVersion) ->
-    [{mod_pubsub, config_parser_helper:mod_config(mod_pubsub, #{
+    [{mod_pubsub_old, config_parser_helper:mod_config(mod_pubsub_old, #{
         plugins => [<<"dag">>, <<"push">>],
         nodetree => nodetree_dag,
         host => subhost_pattern(?PUBSUB_SUB_DOMAIN ++ ".@HOST@"),

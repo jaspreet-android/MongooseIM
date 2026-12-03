@@ -1,3 +1,5 @@
+# mod_global_distrib
+
 ## Module Description
 
 This module enables global distribution of a single XMPP domain.
@@ -31,7 +33,7 @@ Following structures are stored in Redis:
 Example: `"user1@example.com/res" -> "dc2.example.com"`.
 * Domains of components and services registered on the globally distributed host are stored in per-node set structures where the key is `<local_host>#<node_name>#{domains}`, and the values are the domain names.
 Example: `"dc1.example.com#mongoose1@dc1.example.com#{domains}" -> {"muc1.example.com", "muc2.example.com"}`.
-* Domains of non-hidden components and services (see the [`XMPP Components`](../listeners/listen-components.md#xmpp-components-listenservice) documentation) are stored in per-node set structures where the key is `<local_host>#<node_name>#{public_domains}`, and the values are the domain names.
+* Domains of non-hidden components and services (see the [`XMPP Components`](../listeners/listen-components.md) documentation) are stored in per-node set structures where the key is `<local_host>#<node_name>#{public_domains}`, and the values are the domain names.
 * Declared endpoints available on a node are similarly stored in a per-node set structure where the key is `<local_host>#<node_name>#{endpoints}` and the values represent the TCP endpoints of the node.
 Example: `"dc1.example.com#mongoose1@dc1.example.com#{endpoints}" -> {"172.16.2.14#8231", "2001:0db8:85a3:0000:0000:8a2e:0370:7334#8882"}`.
 * Nodes that comprise a host are stored in a set structure with key `<local_host>#{nodes}` and values being the names of the nodes.
@@ -217,41 +219,10 @@ It means that disabled endpoints are periodically verified and if Global Distrib
 !!! Note
     By default `tls` is disabled and all data will be sent via standard TCP connections.
 
-To enable TLS support, the `cacertfile`, `certfile` and `keyfile` options have to be present.
-These options will be passed to the [Erlang SSL](https://www.erlang.org/doc/apps/ssl/ssl.html) library.
+To enable TLS, add a `connections.tls` table with the `certfile` and `keyfile` options.
 
-#### `modules.mod_global_distrib.connections.tls.certfile`
-* **Syntax:** string, path in the file system
-* **Default:** none, this options is mandatory to enable TLS support
-* **Example:** `certfile = "priv/cert.pem"`
-
-Path to the X.509 PEM file with a certificate. If the certificate is signed by an intermediate CA, you should specify here the whole CA chain by concatenating all public keys together.
-
-#### `modules.mod_global_distrib.connections.tls.cacertfile`
-* **Syntax:** string, path in the file system
-* **Default:** none, this options is mandatory to enable TLS support
-* **Example:** `cacertfile = "priv/ca.pem"`
-
-Path to the X.509 PEM file with a CA chain.
-
-#### `modules.mod_global_distrib.connections.tls.keyfile`
-* **Syntax:** string, path in the file system
-* **Default:** none, this options is mandatory to enable TLS support
-* **Example:** `keyfile = "priv/key.pem"`
-
-Path to the X.509 PEM file with the private key.
-
-#### `modules.mod_global_distrib.connections.tls.ciphers`
-* **Syntax:** string
-* **Default:** this option is not set by default - all supported suites are accepted.
-* **Example:** `ciphers = "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384"`
-
-Cipher suites to use with StartTLS or TLS. Please refer to the [OpenSSL documentation](https://docs.openssl.org/master/man1/openssl-ciphers/) for the cipher string format. See the [Erlang/OTP SSL documentation](https://erlang.org/doc/man/ssl.html#t:ciphers/0) for allowed values.
-
-#### `modules.mod_global_distrib.connections.tls.dhfile`
-* **Syntax:** string, path in the file system
-* **Default:** not set
-* **Example:** `dhfile = "dh.pem"`
+The supported TLS options are `verify_mode`, `certfile`, `cacertfile`, `partial_chain`, `ciphers`, `keyfile`, `password`, `versions`, `disconnect_on_failure` and `server_name_indication`.
+See the [C2S TLS options](../listeners/listen-c2s.md#tls-options-for-c2s) and [outgoing SNI options](../configuration/outgoing-connections.md#outgoing_poolsconnectiontlsserver_name_indicationenabled) for details.
 
 ### Redis session storage options
 

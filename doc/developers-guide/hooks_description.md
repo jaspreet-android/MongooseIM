@@ -50,8 +50,8 @@ These hooks are handled by the following modules:
 * [`mod_event_pusher`](../modules/mod_event_pusher.md) - sends selected messages to an external service.
 * [`mod_inbox`](../modules/mod_inbox.md) - stores messages in the user's inbox.
 * [`mod_mam`](../modules/mod_mam.md) - stores outgoing messages in an archive.
-* [`mod_ping`](../modules/mod_ping.md) - upon reception of every message from the client, this module (re)starts a timer;
- if nothing more is received from the client within 60 seconds, it sends an IQ ping, to which the client should reply - which starts another timer.
+* [`mod_ping`](../modules/mod_ping.md) - upon reception of every stanza from the client, this module (re)starts a timer;
+ if no more stanzas are received from the client within `ping_interval`, it sends an IQ ping, to which the client should reply - which starts another timer.
 * [`mod_presence`](../modules/mod_presence.md) - handles presence stanzas, updating the user presence state and broadcasting presence updates.
 * [`mod_privacy`](../modules/mod_privacy.md) - filters sent stanzas according to privacy lists and handles privacy-related IQ requests.
 * [`mod_register`](../modules/mod_register.md) - registers a new user when a registration IQ is received. `user_send_xmlel` is used because the stanza is received while the session is not established.
@@ -87,10 +87,9 @@ The stanza can be filtered out (in case the handler returns `drop`), left unchan
 These hooks are handled by the following modules:
 
 * [`mod_domain_isolation`](../modules/mod_domain_isolation.md) - filters out cross-domain stanzas.
-* [`mod_event_pusher`](../modules/mod_event_pusher.md) - sends out configured events (e.g. push notifications) for incoming stanzas.
 * [`mod_inbox`](../modules/mod_inbox.md) - stores incoming messages in the recipient's inbox.
 * [`mod_mam`](../modules/mod_mam.md) - stores incoming messages in the recipient's archive, and adds MAM-related elements to the message.
-* [`mod_pubsub`](../modules/mod_pubsub.md) - for each subscription authorization form sent by a node owner, the subscription state is updated, and the stanza is dropped.
+* [`mod_pubsub_old`](../modules/mod_pubsub_old.md) - for each subscription authorization form sent by a node owner, the subscription state is updated, and the stanza is dropped.
 * [`mod_smart_markers`](../modules/mod_smart_markers.md) - filters out chat markers, because they are handled separately by `mod_offline_chatmarkers`.
 
 ## `user_receive_*`
@@ -147,6 +146,38 @@ This hook is handled by the following modules, listed in the order of execution:
 
 * `ejabberd_sm` - calls `ejabberd_sm:bounce_offline_message`, which responds with the `<service-unavailable/>` stanza error. In the case of using `mod_mam` the message is actually stored, and no such error should be sent - that's why the module `mod_offline_stub` can be enabled.
 
+## `message_routed`
+
+```erlang
+mongoose_hooks:message_routed(UserStatus, Acc)
+```
+
+This hook is run after routing a message to an existing local user.
+The `UserStatus` argument is `{online, StatusMap}` if the message was routed to at least one online session (i.e. with an integer priority), and `offline` otherwise.
+For users with no selected C2S process, the hook is run before `offline_message` or `offline_groupchat_message`.
+The `StatusMap` is built with the `get_user_status` hook.
+
+### Handler examples
+
+This hook is handled by the following module:
+
+* [`mod_event_pusher`](../modules/mod_event_pusher.md) - generates events e.g. for push notifications.
+
+## `get_user_status`
+
+```erlang
+mongoose_hooks:get_user_status(HostType, Sessions)
+```
+
+This hook is run by `ejabberd_sm` to collect extra status information for online sessions selected for message routing.
+It accumulates a map. If no handler is registered, the result is an empty map.
+
+### Handler examples
+
+This hook is handled by the following module:
+
+* [`mod_csi`](../modules/mod_csi.md) - adds `client_state`: `active` or `inactive`.
+
 ## `remove_user`
 
 ```erlang
@@ -168,7 +199,8 @@ This hook is used by multiple modules, since removing a user requires many clean
 * [`mod_offline`](../modules/mod_offline.md) deletes the user's offline messages;
 * [`mod_privacy`](../modules/mod_privacy.md) removes the user's privacy lists;
 * [`mod_private`](../modules/mod_private.md) removes the user's private xml data storage;
-* [`mod_pubsub`](../modules/mod_pubsub.md) unsubscribes from publish/subscribe channels;
+* [`mod_pubsub`](../modules/mod_pubsub.md) removes the user's PEP data;
+* [`mod_pubsub_old`](../modules/mod_pubsub_old.md) unsubscribes from publish/subscribe channels;
 * [`mod_roster`](../modules/mod_roster.md) removes the user's roster from the database;
 * [`mod_smart_markers`](../modules/mod_smart_markers.md) removes chat markers stored for the user;
 * [`mod_vcard`](../modules/mod_vcard.md) removes user's vCard information.
@@ -184,7 +216,7 @@ Currently, the hook is run inside a global transaction (via `global:trans/4`).
 
 The job of this hook is to remove all processes registered in Mnesia.
 MongooseIM uses Mnesia to store processes through which messages are then routed - like user sessions or server-to-server communication channels - or various handlers, e.g. IQ request handlers.
-Those must obviously be removed when a node goes down, and to do this the modules `ejabberd_local`, `ejabberd_router`, `ejabberd_s2s`, `ejabberd_sm` and `mod_bosh` register their handlers with this hook.
+Those must obviously be removed when a node goes down, and to do this the modules `ejabberd_local`, `ejabberd_router`, `ejabberd_s2s`, `ejabberd_sm` and `service_bosh` register their handlers with this hook.
 
 Number of retries for this transaction is set to 1 which means that in some situations the hook may be run on more than one node in the cluster, especially when there is little garbage to clean after the dead node.
 Setting retries to 0 is not good decision as it was observed that in some setups it may abort the transaction on all nodes.
@@ -243,6 +275,7 @@ This is the perfect place to plug in custom security control.
 * get_mam_pm_gdpr_data
 * get_pep_recipients
 * get_personal_data
+* get_user_status
 * inbox_unread_count
 * invitation_sent
 * is_muc_room_owner
@@ -270,6 +303,7 @@ This is the perfect place to plug in custom security control.
 * mam_remove_archive
 * mam_retraction
 * mam_set_prefs
+* message_routed
 * mod_global_distrib_known_recipient
 * mod_global_distrib_unknown_recipient
 * node_cleanup
